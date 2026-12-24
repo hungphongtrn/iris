@@ -1,0 +1,4575 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://iris.local/spec/schema.json",
+  "title": "_SchemaRoot",
+  "description": "Root wrapper that forces every public type into the exported $defs.",
+  "$comment": "Names under $defs are informative and may differ between generators; the wire discriminator `type` and the member names are normative. The root properties only exist to collect the definitions. Lone surrogates are excluded by SPEC 2.8, not by a pattern.",
+  "x-iris-schema-version": 1,
+  "$defs": {
+    "ApprovalDecided": {
+      "description": "Approval outcome. `approver` is None only for system auto-expiry rejections.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "approval.decided",
+          "default": "approval.decided",
+          "type": "string"
+        },
+        "call_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "approved",
+            "rejected"
+          ],
+          "type": "string"
+        },
+        "decided_at": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "approver": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "call_id",
+        "decision",
+        "decided_at"
+      ],
+      "title": "ApprovalDecided",
+      "type": "object"
+    },
+    "ApprovalDecision": {
+      "description": "Human decision on a parked tool call. `approver` is checked against required_scope.\n\nSPEC §2.3.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "approval.decision",
+          "default": "approval.decision",
+          "type": "string"
+        },
+        "call_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "approver": {
+          "$ref": "#/$defs/Principal"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "call_id",
+        "approved",
+        "approver"
+      ],
+      "title": "ApprovalDecision",
+      "type": "object"
+    },
+    "ApprovalRequestedEvent": {
+      "description": "Client-renderable approval request: tool, args, scope and expiry.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "approval.requested",
+          "default": "approval.requested",
+          "type": "string"
+        },
+        "call_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "args": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "required_scope": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "wake_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "call_id",
+        "step_key",
+        "tool",
+        "args"
+      ],
+      "title": "ApprovalRequestedEvent",
+      "type": "object"
+    },
+    "ApprovalSuperseded": {
+      "description": "A pending approval was abandoned because new input arrived or the run was cancelled.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "approval.superseded",
+          "default": "approval.superseded",
+          "type": "string"
+        },
+        "call_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "reason": {
+          "default": "user_message",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "call_id"
+      ],
+      "title": "ApprovalSuperseded",
+      "type": "object"
+    },
+    "ArtifactRef": {
+      "description": "Opaque reference to bytes stored in an ArtifactStore.",
+      "properties": {
+        "artifact_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "mime_type": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "size_bytes": {
+          "type": "integer"
+        },
+        "sha256": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "mime_type",
+        "size_bytes",
+        "sha256"
+      ],
+      "title": "ArtifactRef",
+      "type": "object"
+    },
+    "AssistantMessage": {
+      "description": "Normalized assistant turn: text plus zero or more wire tool calls.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "assistant.message",
+          "default": "assistant.message",
+          "type": "string"
+        },
+        "generation_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "text": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool_calls": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          },
+          "type": "array"
+        }
+      },
+      "title": "AssistantMessage",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "Cancel": {
+      "description": "Cooperative cancel request for the session's active run or parked state.\n\nSPEC §2.3.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "cancel",
+          "default": "cancel",
+          "type": "string"
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "Cancel",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "CancelRequested": {
+      "description": "Journaled cooperative cancel flag; checked before every LLM call and execute pass.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "cancel.requested",
+          "default": "cancel.requested",
+          "type": "string"
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "CancelRequested",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "ChatMessage": {
+      "description": "OpenAI/OpenRouter chat message.\n\nWire invariants enforced by project_to_messages():\n  - role=\"system\": content is non-empty text.\n  - role=\"user\": content is non-empty text (e.g. a user message or a runtime delta).\n  - role=\"assistant\": either non-empty content or a non-empty tool_calls list.\n  - role=\"tool\": tool_call_id matches a preceding assistant tool call and content\n    is a non-empty string (synthesized when a call was interrupted or superseded).",
+      "properties": {
+        "role": {
+          "enum": [
+            "system",
+            "user",
+            "assistant",
+            "tool"
+          ],
+          "type": "string"
+        },
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tool_calls": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ToolCall"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tool_call_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "title": "ChatMessage",
+      "type": "object"
+    },
+    "ChatRequest": {
+      "description": "OpenAI/OpenRouter chat completions request (non-streaming wire shape).",
+      "properties": {
+        "model": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          },
+          "type": "array"
+        },
+        "tools": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ToolDef"
+          },
+          "type": "array"
+        },
+        "tool_choice": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "temperature": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "max_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stream": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "messages"
+      ],
+      "title": "ChatRequest",
+      "type": "object"
+    },
+    "ChatResponse": {
+      "description": "OpenAI/OpenRouter chat completions response body.",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "created": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "choices": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Choice"
+          },
+          "type": "array"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "ChatResponse",
+      "type": "object"
+    },
+    "Choice": {
+      "description": "One completion choice returned by the model provider.",
+      "properties": {
+        "index": {
+          "default": 0,
+          "type": "integer"
+        },
+        "message": {
+          "$ref": "#/$defs/ChatMessage"
+        },
+        "finish_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "title": "Choice",
+      "type": "object"
+    },
+    "ClientStreamEvent": {
+      "discriminator": {
+        "mapping": {
+          "approval.requested": "#/$defs/ApprovalRequestedEvent",
+          "generation.aborted": "#/$defs/GenerationAborted",
+          "text.delta": "#/$defs/TextDelta",
+          "tool.completed": "#/$defs/ToolCompletedEvent",
+          "tool.parked": "#/$defs/ToolParkedEvent",
+          "tool.started": "#/$defs/ToolStartedEvent",
+          "turn.done": "#/$defs/TurnDoneEvent",
+          "turn.failed": "#/$defs/TurnFailedEvent",
+          "turn.parked": "#/$defs/TurnParkedEvent"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TextDelta"
+        },
+        {
+          "$ref": "#/$defs/GenerationAborted"
+        },
+        {
+          "$ref": "#/$defs/ToolStartedEvent"
+        },
+        {
+          "$ref": "#/$defs/ToolCompletedEvent"
+        },
+        {
+          "$ref": "#/$defs/ToolParkedEvent"
+        },
+        {
+          "$ref": "#/$defs/ApprovalRequestedEvent"
+        },
+        {
+          "$ref": "#/$defs/TurnDoneEvent"
+        },
+        {
+          "$ref": "#/$defs/TurnParkedEvent"
+        },
+        {
+          "$ref": "#/$defs/TurnFailedEvent"
+        }
+      ]
+    },
+    "CompactionRecord": {
+      "description": "Summary checkpoint. Rows are never deleted; rehydration starts from the latest one.\n\n`run_counters` checkpoints the open run's cumulative budget counters at the\nanchor so budget enforcement is not reset by compaction. `open_run_message_id`\nis the message_id of the `user.message` that started the open run (null when\nthere is no open run or that message had no id). `open_run_principal` is that\nmessage's caller identity (null when there is no open run); it is identity for\ntools, audit and correlation and authorizes nothing by itself. Readers require\n`anchor_version == COMPACTION_ANCHOR_VERSION`.\n\nSPEC §5.8.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "compaction",
+          "default": "compaction",
+          "type": "string"
+        },
+        "anchor_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "compacted_up_to_offset": {
+          "type": "integer"
+        },
+        "summary_messages": {
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          },
+          "type": "array"
+        },
+        "manifest_snapshot": {
+          "$ref": "#/$defs/Manifest"
+        },
+        "run_counters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunCounters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "recent_message_ids": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "open_run_message_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_run_principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_run_session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_run_approval_call_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_run_wake_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "system_prompt": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "next_call_seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "compacted_up_to_offset",
+        "summary_messages",
+        "manifest_snapshot"
+      ],
+      "title": "CompactionRecord",
+      "type": "object"
+    },
+    "Completed": {
+      "description": "Sandbox pass finished normally.\n\nSPEC §2.7.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "completed",
+          "default": "completed",
+          "type": "string"
+        },
+        "output": {
+          "default": null
+        },
+        "stdout": {
+          "default": "",
+          "type": "string"
+        },
+        "new_state_blob": {
+          "anyOf": [
+            {
+              "format": "base64url",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "Completed",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "ExecBudget": {
+      "description": "Per-drive execution budget. Explicit input to drive(), never hardcoded.\n\nSPEC §5.3.",
+      "properties": {
+        "max_llm_turns": {
+          "default": 8,
+          "type": "integer"
+        },
+        "max_tool_calls_per_turn": {
+          "default": 16,
+          "type": "integer"
+        },
+        "max_cost_usd": {
+          "default": 1.0,
+          "type": "number"
+        },
+        "restart_limit": {
+          "default": 3,
+          "type": "integer"
+        },
+        "max_wakeups": {
+          "default": 3,
+          "type": "integer"
+        },
+        "max_deadline_continuations": {
+          "default": 8,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "default": 32768,
+          "type": "integer"
+        }
+      },
+      "title": "ExecBudget",
+      "type": "object"
+    },
+    "ExecLimits": {
+      "description": "Resource limits passed to a sandbox. Adapters map what they can enforce.",
+      "properties": {
+        "max_memory_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "max_duration_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "max_recursion_depth": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "ExecLimits",
+      "type": "object"
+    },
+    "ExecuteResultRecord": {
+      "description": "The tool result string fed back to the LLM for an execute tool call.\n\nSPEC §5.3 Step C, §5.10.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "execute.result",
+          "default": "execute.result",
+          "type": "string"
+        },
+        "tool_call_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "content": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ExecuteStatus",
+          "default": "ok"
+        },
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "next_step_index": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "tool_call_id",
+        "content"
+      ],
+      "title": "ExecuteResultRecord",
+      "type": "object"
+    },
+    "ExecuteStatus": {
+      "enum": [
+        "ok",
+        "error",
+        "unconfirmed",
+        "rejected",
+        "replay_diverged",
+        "wait_limit_exceeded"
+      ],
+      "type": "string"
+    },
+    "Failed": {
+      "description": "Sandbox pass failed with an error message and captured stdout.\n\nSPEC §2.7.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "failed",
+          "default": "failed",
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "stdout": {
+          "default": "",
+          "type": "string"
+        },
+        "state_blob": {
+          "anyOf": [
+            {
+              "format": "base64url",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "error"
+      ],
+      "title": "Failed",
+      "type": "object"
+    },
+    "FunctionCall": {
+      "description": "Function name and JSON-encoded arguments inside a wire ToolCall.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "arguments"
+      ],
+      "title": "FunctionCall",
+      "type": "object"
+    },
+    "FunctionDef": {
+      "description": "JSON schema definition of a callable tool function.",
+      "properties": {
+        "name": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "parameters": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "FunctionDef",
+      "type": "object"
+    },
+    "GenerationAborted": {
+      "description": "A generation was aborted before completion; clients discard partial draft by id.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "generation.aborted",
+          "default": "generation.aborted",
+          "type": "string"
+        },
+        "generation_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "generation_id"
+      ],
+      "title": "GenerationAborted",
+      "type": "object"
+    },
+    "Input": {
+      "discriminator": {
+        "mapping": {
+          "approval.decision": "#/$defs/ApprovalDecision",
+          "cancel": "#/$defs/Cancel",
+          "resume.delay": "#/$defs/ResumeDelay",
+          "user.message": "#/$defs/UserMessage"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UserMessage"
+        },
+        {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        {
+          "$ref": "#/$defs/ResumeDelay"
+        },
+        {
+          "$ref": "#/$defs/Cancel"
+        }
+      ]
+    },
+    "InputRejected": {
+      "description": "The input was refused; nothing was appended and the session is unchanged.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "input.rejected",
+          "default": "input.rejected",
+          "type": "string"
+        },
+        "code": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "error": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "code",
+        "error"
+      ],
+      "title": "InputRejected",
+      "type": "object"
+    },
+    "JournalRecord": {
+      "discriminator": {
+        "mapping": {
+          "approval.decided": "#/$defs/ApprovalDecided",
+          "approval.superseded": "#/$defs/ApprovalSuperseded",
+          "assistant.message": "#/$defs/AssistantMessage",
+          "cancel.requested": "#/$defs/CancelRequested",
+          "compaction": "#/$defs/CompactionRecord",
+          "execute.result": "#/$defs/ExecuteResultRecord",
+          "llm.request": "#/$defs/LlmRequest",
+          "llm.response": "#/$defs/LlmResponse",
+          "runtime.update": "#/$defs/RuntimeUpdate",
+          "session.created": "#/$defs/SessionCreated",
+          "step.completed": "#/$defs/StepCompleted",
+          "step.pending": "#/$defs/StepPending",
+          "step.started": "#/$defs/StepStarted",
+          "step.unconfirmed": "#/$defs/StepUnconfirmed",
+          "tool.parked": "#/$defs/ToolParked",
+          "turn.done": "#/$defs/TurnDoneRecord",
+          "turn.failed": "#/$defs/TurnFailedRecord",
+          "turn.parked": "#/$defs/TurnParkedRecord",
+          "turn.paused": "#/$defs/TurnPaused",
+          "user.message": "#/$defs/UserMessageRecord",
+          "wake.consumed": "#/$defs/WakeConsumed"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SessionCreated"
+        },
+        {
+          "$ref": "#/$defs/UserMessageRecord"
+        },
+        {
+          "$ref": "#/$defs/RuntimeUpdate"
+        },
+        {
+          "$ref": "#/$defs/LlmRequest"
+        },
+        {
+          "$ref": "#/$defs/LlmResponse"
+        },
+        {
+          "$ref": "#/$defs/AssistantMessage"
+        },
+        {
+          "$ref": "#/$defs/StepStarted"
+        },
+        {
+          "$ref": "#/$defs/StepCompleted"
+        },
+        {
+          "$ref": "#/$defs/StepPending"
+        },
+        {
+          "$ref": "#/$defs/StepUnconfirmed"
+        },
+        {
+          "$ref": "#/$defs/ToolParked"
+        },
+        {
+          "$ref": "#/$defs/ApprovalDecided"
+        },
+        {
+          "$ref": "#/$defs/ApprovalSuperseded"
+        },
+        {
+          "$ref": "#/$defs/TurnParkedRecord"
+        },
+        {
+          "$ref": "#/$defs/TurnPaused"
+        },
+        {
+          "$ref": "#/$defs/WakeConsumed"
+        },
+        {
+          "$ref": "#/$defs/TurnDoneRecord"
+        },
+        {
+          "$ref": "#/$defs/TurnFailedRecord"
+        },
+        {
+          "$ref": "#/$defs/CancelRequested"
+        },
+        {
+          "$ref": "#/$defs/CompactionRecord"
+        },
+        {
+          "$ref": "#/$defs/ExecuteResultRecord"
+        }
+      ]
+    },
+    "LlmRequest": {
+      "description": "Intent-first record of an LLM call, written before dispatch.\n\n`request` holds the wire request without `messages`. The messages are the\nprojection of the records preceding this one; `message_count` and\n`messages_sha256` (SHA-256 of the canonical JSON of the whole message list)\nverify a rebuild, so the record does not grow with history. `audit` refers to\nthe full wire request when request auditing is on.\n\n`generation_id` tags the attempted generation; `attempt` is 1-based for retries\nof the same LLM turn.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "llm.request",
+          "default": "llm.request",
+          "type": "string"
+        },
+        "generation_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "request": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "message_count": {
+          "type": "integer"
+        },
+        "messages_sha256": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "attempt": {
+          "default": 1,
+          "type": "integer"
+        },
+        "audit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "generation_id",
+        "request",
+        "message_count",
+        "messages_sha256"
+      ],
+      "title": "LlmRequest",
+      "type": "object"
+    },
+    "LlmResponse": {
+      "description": "Completed LLM call: raw wire response JSON plus usage and cost.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "llm.response",
+          "default": "llm.response",
+          "type": "string"
+        },
+        "generation_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "response": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cost_usd": {
+          "default": 0.0,
+          "type": "number"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "finish_reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "generation_id",
+        "response"
+      ],
+      "title": "LlmResponse",
+      "type": "object"
+    },
+    "Manifest": {
+      "description": "Snapshot of the currently announced tools and skills for a session.",
+      "properties": {
+        "tools": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ToolSpec"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SkillSpec"
+          },
+          "type": "array"
+        }
+      },
+      "title": "Manifest",
+      "type": "object"
+    },
+    "ManifestDiff": {
+      "description": "Names added, removed or changed between two announced manifests.",
+      "properties": {
+        "added_tools": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "removed_tools": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "changed_tools": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "added_skills": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "removed_skills": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "changed_skills": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "title": "ManifestDiff",
+      "type": "object"
+    },
+    "ModelEvent": {
+      "discriminator": {
+        "mapping": {
+          "model.generation_aborted": "#/$defs/ModelGenerationAborted",
+          "model.text_delta": "#/$defs/ModelTextDelta"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ModelTextDelta"
+        },
+        {
+          "$ref": "#/$defs/ModelGenerationAborted"
+        }
+      ]
+    },
+    "ModelGenerationAborted": {
+      "description": "ModelClient reports that a generation was aborted mid-stream.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "model.generation_aborted",
+          "default": "model.generation_aborted",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "ModelGenerationAborted",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "ModelTextDelta": {
+      "description": "Text chunk emitted by a ModelClient, without a generation_id yet.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "model.text_delta",
+          "default": "model.text_delta",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "text"
+      ],
+      "title": "ModelTextDelta",
+      "type": "object"
+    },
+    "NoOp": {
+      "description": "Stale or irrelevant input; nothing was appended.\n\nWhen the session has an active park, `park_reason`, `wake_id` and `wake_at`\ndescribe it so the host can re-arm a lost wake.\n\nSPEC §2.4.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "noop",
+          "default": "noop",
+          "type": "string"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "park_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParkReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "wake_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "wake_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "NoOp",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "Outcome": {
+      "discriminator": {
+        "mapping": {
+          "input.rejected": "#/$defs/InputRejected",
+          "noop": "#/$defs/NoOp",
+          "session.busy": "#/$defs/SessionBusy",
+          "turn.done": "#/$defs/TurnDone",
+          "turn.failed": "#/$defs/TurnFailed",
+          "turn.parked": "#/$defs/TurnParked"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TurnDone"
+        },
+        {
+          "$ref": "#/$defs/TurnParked"
+        },
+        {
+          "$ref": "#/$defs/TurnFailed"
+        },
+        {
+          "$ref": "#/$defs/SessionBusy"
+        },
+        {
+          "$ref": "#/$defs/NoOp"
+        },
+        {
+          "$ref": "#/$defs/InputRejected"
+        }
+      ]
+    },
+    "ParkReason": {
+      "enum": [
+        "approval",
+        "delay",
+        "deadline"
+      ],
+      "type": "string"
+    },
+    "Parked": {
+      "description": "Sandbox paused at a host call (approval gate); state_blob is its snapshot.\n\nSPEC §2.7.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "parked",
+          "default": "parked",
+          "type": "string"
+        },
+        "pending_call": {
+          "$ref": "#/$defs/PendingHostCall"
+        },
+        "state_blob": {
+          "anyOf": [
+            {
+              "format": "base64url",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stdout": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "pending_call"
+      ],
+      "title": "Parked",
+      "type": "object"
+    },
+    "Pending": {
+      "description": "Tool signal: no result yet; park the turn until `wake_at` and retry the call.\n\nSPEC §2.2.",
+      "properties": {
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status": {
+          "const": "pending",
+          "default": "pending",
+          "type": "string"
+        },
+        "wake_at": {
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "wake_at"
+      ],
+      "title": "Pending",
+      "type": "object"
+    },
+    "PendingHostCall": {
+      "description": "A host call the sandbox paused on, identified by fn name, args and step_key.\n\nSPEC §2.7.",
+      "properties": {
+        "fn": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "args": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fn",
+        "args",
+        "step_key"
+      ],
+      "title": "PendingHostCall",
+      "type": "object"
+    },
+    "Principal": {
+      "description": "External identity attached to inputs, approvals and journaled records.\n\nNever projected into the client stream.",
+      "properties": {
+        "tenant_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "actor_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "scopes": {
+          "default": [],
+          "items": {
+            "pattern": "^[^\\u0000]*$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tenant_id",
+        "actor_id"
+      ],
+      "title": "Principal",
+      "type": "object"
+    },
+    "ReplayDiverged": {
+      "description": "Fail-closed signal: replayed script diverged from journaled steps.\n\nSPEC §2.2.",
+      "properties": {
+        "status": {
+          "const": "replay_diverged",
+          "default": "replay_diverged",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "unconfirmed": {
+          "items": {
+            "$ref": "#/$defs/Unconfirmed"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "step_key"
+      ],
+      "title": "ReplayDiverged",
+      "type": "object"
+    },
+    "ResumeDelay": {
+      "description": "Host wakeup for a delay or deadline park; fenced by `wake_id`.\n\nSPEC §2.3.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "resume.delay",
+          "default": "resume.delay",
+          "type": "string"
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "wake_id"
+      ],
+      "title": "ResumeDelay",
+      "type": "object"
+    },
+    "RunCounters": {
+      "description": "Cumulative per-run counters that survive compaction.\n\nThey are checkpointed in `CompactionRecord.run_counters` so a drive\nthat rehydrates from an anchor still enforces `ExecBudget` limits over the whole run instead\nof only the post-anchor tail.\n\nSPEC §5.3.",
+      "properties": {
+        "llm_turns": {
+          "default": 0,
+          "type": "integer"
+        },
+        "cost_usd": {
+          "default": 0.0,
+          "type": "number"
+        },
+        "delay_parks": {
+          "default": 0,
+          "type": "integer"
+        },
+        "attempts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "deadline_pauses": {
+          "default": 0,
+          "type": "integer"
+        }
+      },
+      "title": "RunCounters",
+      "type": "object"
+    },
+    "RuntimeUpdate": {
+      "description": "Append-only manifest change announcement rendered as a cache-safe delta.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "runtime.update",
+          "default": "runtime.update",
+          "type": "string"
+        },
+        "diff": {
+          "$ref": "#/$defs/ManifestDiff"
+        },
+        "announced_manifest": {
+          "$ref": "#/$defs/Manifest"
+        },
+        "rendered_text": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "diff",
+        "announced_manifest",
+        "rendered_text"
+      ],
+      "title": "RuntimeUpdate",
+      "type": "object"
+    },
+    "SandboxContext": {
+      "description": "Environment injected at Sandbox.open(): session id, host fn names and limits.",
+      "properties": {
+        "session_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "host_functions": {
+          "default": [
+            "tools.call",
+            "tools.search",
+            "tools.describe",
+            "skills.load",
+            "artifacts.read"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limits": {
+          "$ref": "#/$defs/ExecLimits",
+          "default": {
+            "max_memory_bytes": null,
+            "max_duration_ms": null,
+            "max_recursion_depth": null
+          }
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "title": "SandboxContext",
+      "type": "object"
+    },
+    "SandboxResult": {
+      "discriminator": {
+        "mapping": {
+          "completed": "#/$defs/Completed",
+          "failed": "#/$defs/Failed",
+          "parked": "#/$defs/Parked"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Completed"
+        },
+        {
+          "$ref": "#/$defs/Parked"
+        },
+        {
+          "$ref": "#/$defs/Failed"
+        }
+      ]
+    },
+    "SessionBusy": {
+      "description": "Another invocation holds the session lease or the CAS offset raced; retry later.\n\nSPEC §2.4.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "session.busy",
+          "default": "session.busy",
+          "type": "string"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "SessionBusy",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "SessionCreated": {
+      "description": "First record of a session: freezes identity, initial manifest and system prompt.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "session.created",
+          "default": "session.created",
+          "type": "string"
+        },
+        "session_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "manifest": {
+          "$ref": "#/$defs/Manifest"
+        },
+        "system_prompt": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "model": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "agent_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "session_id",
+        "manifest"
+      ],
+      "title": "SessionCreated",
+      "type": "object"
+    },
+    "SkillSpec": {
+      "description": "Declarative description of a procedural skill (Markdown SOP) loaded via skills.load.",
+      "properties": {
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "content": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "SkillSpec",
+      "type": "object"
+    },
+    "StepCompleted": {
+      "description": "Tool call finished. `result` is the JSON value, or `artifact` replaces it on spill.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "step.completed",
+          "default": "step.completed",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "result": {
+          "default": null
+        },
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pass_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "step_key"
+      ],
+      "title": "StepCompleted",
+      "type": "object"
+    },
+    "StepPending": {
+      "description": "Tool returned Pending(wake_at, note); the pass parks until wake_at then retries.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "step.pending",
+          "default": "step.pending",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "wake_at": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "attempt": {
+          "default": 1,
+          "type": "integer"
+        },
+        "pass_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "step_key",
+        "tool",
+        "wake_at"
+      ],
+      "title": "StepPending",
+      "type": "object"
+    },
+    "StepStarted": {
+      "description": "Intent-first record written before a host tool call is dispatched.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "step.started",
+          "default": "step.started",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "args_hash": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "attempt": {
+          "default": 1,
+          "type": "integer"
+        },
+        "pass_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "step_key",
+        "tool",
+        "args_hash"
+      ],
+      "title": "StepStarted",
+      "type": "object"
+    },
+    "StepUnconfirmed": {
+      "description": "Unsafe tool outcome unknown (crash or exception after step.started).\n\nSPEC §5.5.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "step.unconfirmed",
+          "default": "step.unconfirmed",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "args_hash": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "unconfirmed": {
+          "$ref": "#/$defs/Unconfirmed"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pass_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "step_key",
+        "tool",
+        "args_hash",
+        "unconfirmed"
+      ],
+      "title": "StepUnconfirmed",
+      "type": "object"
+    },
+    "StopReason": {
+      "enum": [
+        "assistant",
+        "budget_exhausted",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "TextDelta": {
+      "description": "Incremental assistant text chunk, tagged with its generation_id.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "text.delta",
+          "default": "text.delta",
+          "type": "string"
+        },
+        "generation_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "delta": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "generation_id",
+        "delta"
+      ],
+      "title": "TextDelta",
+      "type": "object"
+    },
+    "ToolCall": {
+      "description": "OpenAI chat-format tool call emitted by an assistant message.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "function",
+          "default": "function",
+          "type": "string"
+        },
+        "function": {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      },
+      "required": [
+        "id",
+        "function"
+      ],
+      "title": "ToolCall",
+      "type": "object"
+    },
+    "ToolCompletedEvent": {
+      "description": "A host tool call settled (ok, error or unconfirmed).",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "tool.completed",
+          "default": "tool.completed",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "status": {
+          "default": "ok",
+          "enum": [
+            "ok",
+            "error",
+            "unconfirmed"
+          ],
+          "type": "string"
+        },
+        "call_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "step_key",
+        "tool"
+      ],
+      "title": "ToolCompletedEvent",
+      "type": "object"
+    },
+    "ToolDef": {
+      "description": "OpenAI chat-format tool definition. Iris declares exactly one: execute.",
+      "properties": {
+        "type": {
+          "const": "function",
+          "default": "function",
+          "type": "string"
+        },
+        "function": {
+          "$ref": "#/$defs/FunctionDef"
+        }
+      },
+      "required": [
+        "function"
+      ],
+      "title": "ToolDef",
+      "type": "object"
+    },
+    "ToolParked": {
+      "description": "Approval gate hit: tool call intent plus optional base64 sandbox snapshot.\n\nSPEC §5.7.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "tool.parked",
+          "default": "tool.parked",
+          "type": "string"
+        },
+        "call_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "args": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "state_blob": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "required_scope": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "pass_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stdout": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "call_id",
+        "step_key",
+        "tool",
+        "args",
+        "wake_id"
+      ],
+      "title": "ToolParked",
+      "type": "object"
+    },
+    "ToolParkedEvent": {
+      "description": "A tool call parked awaiting approval (client-safe summary, no args or state blob).",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "tool.parked",
+          "default": "tool.parked",
+          "type": "string"
+        },
+        "call_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "call_id",
+        "step_key",
+        "tool",
+        "wake_id"
+      ],
+      "title": "ToolParkedEvent",
+      "type": "object"
+    },
+    "ToolPolicy": {
+      "description": "Replay and approval policy for a tool.\n\n`replay`:\n  - \"safe\": pure read or provably idempotent; an interrupted in-flight call may be\n    re-executed on replay.\n  - \"unsafe\" (default): if a worker crashes after `step.started` and before\n    `step.completed`, replay never re-runs it; an enriched `Unconfirmed` result is\n    fed back to the model instead.\n`approval`: \"none\" (default) or \"required\" (human approval must be recorded before\ndispatch). `required_scope`: optional scope the approver's Principal must carry.",
+      "properties": {
+        "replay": {
+          "default": "unsafe",
+          "enum": [
+            "safe",
+            "unsafe"
+          ],
+          "type": "string"
+        },
+        "approval": {
+          "default": "none",
+          "enum": [
+            "none",
+            "required"
+          ],
+          "type": "string"
+        },
+        "required_scope": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "ToolPolicy",
+      "type": "object"
+    },
+    "ToolSpec": {
+      "description": "Declarative description of a tool registered in the manifest.\n\n`verify_with` names a read tool the model should call to reconcile an unconfirmed\ncall; `reconcile_note` is the actionable hint embedded in the Unconfirmed payload.",
+      "properties": {
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "input_schema": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        },
+        "policy": {
+          "$ref": "#/$defs/ToolPolicy",
+          "default": {
+            "replay": "unsafe",
+            "approval": "none",
+            "required_scope": null
+          }
+        },
+        "verify_with": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reconcile_note": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ToolSpec",
+      "type": "object"
+    },
+    "ToolStartedEvent": {
+      "description": "A host tool call was dispatched. Never contains arguments or results.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "tool.started",
+          "default": "tool.started",
+          "type": "string"
+        },
+        "step_key": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "step_key",
+        "tool"
+      ],
+      "title": "ToolStartedEvent",
+      "type": "object"
+    },
+    "TurnDone": {
+      "description": "Run finished; no further compute is scheduled.\n\nSPEC §2.4.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "turn.done",
+          "default": "turn.done",
+          "type": "string"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stop_reason": {
+          "$ref": "#/$defs/StopReason",
+          "default": "assistant"
+        }
+      },
+      "title": "TurnDone",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "TurnDoneEvent": {
+      "description": "Stream event mirroring turn.done.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.done",
+          "default": "turn.done",
+          "type": "string"
+        },
+        "stop_reason": {
+          "$ref": "#/$defs/StopReason",
+          "default": "assistant"
+        }
+      },
+      "title": "TurnDoneEvent",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "TurnDoneRecord": {
+      "description": "End of a run (the session itself remains reusable for later messages).",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.done",
+          "default": "turn.done",
+          "type": "string"
+        },
+        "stop_reason": {
+          "$ref": "#/$defs/StopReason",
+          "default": "assistant"
+        }
+      },
+      "title": "TurnDoneRecord",
+      "type": "object",
+      "required": [
+        "type",
+        "v"
+      ]
+    },
+    "TurnFailed": {
+      "description": "Run terminated with an error and no retry scheduled.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "turn.failed",
+          "default": "turn.failed",
+          "type": "string"
+        },
+        "error": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "error"
+      ],
+      "title": "TurnFailed",
+      "type": "object"
+    },
+    "TurnFailedEvent": {
+      "description": "Stream event mirroring turn.failed.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.failed",
+          "default": "turn.failed",
+          "type": "string"
+        },
+        "error": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "error"
+      ],
+      "title": "TurnFailedEvent",
+      "type": "object"
+    },
+    "TurnFailedRecord": {
+      "description": "End of a run with a fatal error.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.failed",
+          "default": "turn.failed",
+          "type": "string"
+        },
+        "error": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "error"
+      ],
+      "title": "TurnFailedRecord",
+      "type": "object"
+    },
+    "TurnParked": {
+      "description": "Turn parked cleanly and released all compute.\n\nreason=\"approval\": call_id identifies the pending approval; wake_at is expires_at.\nreason=\"delay\": wake_at is when the host should resume with ResumeDelay(wake_id).\nreason=\"deadline\": wake_at is None; resume with ResumeDelay(wake_id) when time allows.\n\nSPEC §2.4.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "turn.parked",
+          "default": "turn.parked",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ParkReason"
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "wake_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "call_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "reason",
+        "wake_id"
+      ],
+      "title": "TurnParked",
+      "type": "object"
+    },
+    "TurnParkedEvent": {
+      "description": "Stream event mirroring turn.parked or turn.paused.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.parked",
+          "default": "turn.parked",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/ParkReason"
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "wake_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "call_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "reason",
+        "wake_id"
+      ],
+      "title": "TurnParkedEvent",
+      "type": "object"
+    },
+    "TurnParkedRecord": {
+      "description": "Journaled park for approval or delay (deadline parks use turn.paused).\n\nSPEC §5.7.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.parked",
+          "default": "turn.parked",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "approval",
+            "delay"
+          ],
+          "type": "string"
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "wake_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "call_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "reason",
+        "wake_id"
+      ],
+      "title": "TurnParkedRecord",
+      "type": "object"
+    },
+    "TurnPaused": {
+      "description": "Journaled deadline pause; resumable with ResumeDelay(wake_id).",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.paused",
+          "default": "turn.paused",
+          "type": "string"
+        },
+        "reason": {
+          "const": "deadline",
+          "default": "deadline",
+          "type": "string"
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "deadline_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "wake_id"
+      ],
+      "title": "TurnPaused",
+      "type": "object"
+    },
+    "Unconfirmed": {
+      "description": "Enriched fail-closed result for an unsafe tool whose outcome is unknown.\n\n`correlation_id` equals the step_key passed to ToolContext. `verify_with` and\n`reconcile_note` come from the tool's ToolSpec.\n\nSPEC §2.2.",
+      "properties": {
+        "status": {
+          "const": "unconfirmed",
+          "default": "unconfirmed",
+          "type": "string"
+        },
+        "correlation_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "verify_with": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reconcile_note": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "correlation_id"
+      ],
+      "title": "Unconfirmed",
+      "type": "object"
+    },
+    "Usage": {
+      "description": "Token usage and optional upstream cost reported by OpenRouter.",
+      "properties": {
+        "prompt_tokens": {
+          "default": 0,
+          "type": "integer"
+        },
+        "completion_tokens": {
+          "default": 0,
+          "type": "integer"
+        },
+        "total_tokens": {
+          "default": 0,
+          "type": "integer"
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "Usage",
+      "type": "object"
+    },
+    "UserMessage": {
+      "description": "User-authored message that starts a new run (or supersedes a parked turn).\n\n`message_id` is an optional caller-supplied dedupe key for at-least-once\ndelivery: a redelivered message whose id was already accepted (and whose run\nalready finished) is a NoOp instead of a new run.\n\nSPEC §2.3.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "type": {
+          "const": "user.message",
+          "default": "user.message",
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "text": {
+          "type": "string"
+        },
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "type": "array"
+        },
+        "message_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "principal",
+        "text"
+      ],
+      "title": "UserMessage",
+      "type": "object"
+    },
+    "UserMessageRecord": {
+      "description": "Journaled copy of an accepted UserMessage.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sanitized": {
+          "default": false,
+          "type": "boolean"
+        },
+        "raw_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "user.message",
+          "default": "user.message",
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "text": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "type": "array"
+        },
+        "message_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "principal",
+        "text"
+      ],
+      "title": "UserMessageRecord",
+      "type": "object"
+    },
+    "WaitLimitExceeded": {
+      "description": "Tool result returned when budget.max_wakeups is exhausted.\n\nSPEC §2.2.",
+      "properties": {
+        "status": {
+          "const": "wait_limit_exceeded",
+          "default": "wait_limit_exceeded",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "WaitLimitExceeded",
+      "type": "object"
+    },
+    "WakeConsumed": {
+      "description": "A delay or deadline wake_id was accepted and consumed; duplicates become NoOp.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ts": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "wake.consumed",
+          "default": "wake.consumed",
+          "type": "string"
+        },
+        "wake_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "wake_id"
+      ],
+      "title": "WakeConsumed",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "principal": {
+      "$ref": "#/$defs/Principal"
+    },
+    "artifact_ref": {
+      "$ref": "#/$defs/ArtifactRef"
+    },
+    "exec_budget": {
+      "$ref": "#/$defs/ExecBudget"
+    },
+    "manifest": {
+      "$ref": "#/$defs/Manifest"
+    },
+    "inputs": {
+      "items": {
+        "$ref": "#/$defs/Input"
+      },
+      "type": "array"
+    },
+    "outcomes": {
+      "items": {
+        "$ref": "#/$defs/Outcome"
+      },
+      "type": "array"
+    },
+    "journal_records": {
+      "items": {
+        "$ref": "#/$defs/JournalRecord"
+      },
+      "type": "array"
+    },
+    "stream_events": {
+      "items": {
+        "$ref": "#/$defs/ClientStreamEvent"
+      },
+      "type": "array"
+    },
+    "model_events": {
+      "items": {
+        "$ref": "#/$defs/ModelEvent"
+      },
+      "type": "array"
+    },
+    "sandbox_context": {
+      "$ref": "#/$defs/SandboxContext"
+    },
+    "sandbox_results": {
+      "items": {
+        "$ref": "#/$defs/SandboxResult"
+      },
+      "type": "array"
+    },
+    "chat_message": {
+      "$ref": "#/$defs/ChatMessage"
+    },
+    "chat_request": {
+      "$ref": "#/$defs/ChatRequest"
+    },
+    "chat_response": {
+      "$ref": "#/$defs/ChatResponse"
+    },
+    "pending": {
+      "$ref": "#/$defs/Pending"
+    },
+    "unconfirmed": {
+      "$ref": "#/$defs/Unconfirmed"
+    },
+    "replay_diverged": {
+      "$ref": "#/$defs/ReplayDiverged"
+    },
+    "wait_limit_exceeded": {
+      "$ref": "#/$defs/WaitLimitExceeded"
+    }
+  },
+  "required": [
+    "principal",
+    "artifact_ref",
+    "exec_budget",
+    "manifest",
+    "inputs",
+    "outcomes",
+    "journal_records",
+    "stream_events",
+    "model_events",
+    "sandbox_context",
+    "sandbox_results",
+    "chat_message",
+    "chat_request",
+    "chat_response",
+    "pending",
+    "unconfirmed",
+    "replay_diverged",
+    "wait_limit_exceeded"
+  ],
+  "type": "object"
+}

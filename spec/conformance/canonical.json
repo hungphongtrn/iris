@@ -1,0 +1,239 @@
+{
+  "v": 1,
+  "description": "Canonical JSON (iris profile of RFC 8785 / JCS), SPEC 4. A vector gives `value` (a JSON value) or `input` (JSON text). Use `input` when number text matters: integer numerals (no fraction or exponent) must be decoded exactly at any magnitude and every other numeral as an IEEE-754 double. `canonical` is the exact output text and `sha256` the lowercase hex SHA-256 of its UTF-8 bytes.",
+  "vectors": [
+    {
+      "name": "empty_object",
+      "value": {},
+      "canonical": "{}",
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "name": "empty_array",
+      "value": [],
+      "canonical": "[]",
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "name": "key_sort_basic",
+      "value": {
+        "b": 1,
+        "a": 2,
+        "c": 3
+      },
+      "canonical": "{\"a\":2,\"b\":1,\"c\":3}",
+      "sha256": "e145110e712e3ed0a6b233551b27a90aa39b4c93ed67e111ba2002d16e5ed1fa"
+    },
+    {
+      "name": "nested",
+      "value": {
+        "z": {
+          "b": [
+            true,
+            false,
+            null
+          ],
+          "a": {
+            "y": 2,
+            "x": 1
+          }
+        },
+        "a": [
+          {
+            "k": "v"
+          }
+        ]
+      },
+      "canonical": "{\"a\":[{\"k\":\"v\"}],\"z\":{\"a\":{\"x\":1,\"y\":2},\"b\":[true,false,null]}}",
+      "sha256": "9b1ec10a6954f3b758deaa94534d8960a06105bc243504c9c0834f75cb1fc079"
+    },
+    {
+      "name": "unicode",
+      "value": {
+        "日": "日本語",
+        "emoji": "😀 café",
+        "escape": "line\n\ttab \"quote\" back\\slash \u0001"
+      },
+      "canonical": "{\"emoji\":\"😀 café\",\"escape\":\"line\\n\\ttab \\\"quote\\\" back\\\\slash \\u0001\",\"日\":\"日本語\"}",
+      "sha256": "9601d372aa5802b4d0a1c35449b7bd8b735d13db693654a72805170542b4024a"
+    },
+    {
+      "name": "float_normalization",
+      "value": {
+        "one": 1.0,
+        "neg_zero": -0.0,
+        "half": 2.5,
+        "small": 1e-07,
+        "boundary": 1e-06,
+        "big": 1e+21,
+        "int_big": 1e+20
+      },
+      "canonical": "{\"big\":1e+21,\"boundary\":0.000001,\"half\":2.5,\"int_big\":100000000000000000000,\"neg_zero\":0,\"one\":1,\"small\":1e-7}",
+      "sha256": "b995e75b701e33c7df723c553b6fc358f9e9772347fb7fc8453a1d6f4803eaa6"
+    },
+    {
+      "name": "utf16_key_order",
+      "value": {
+        "": "bmp-private",
+        "😀": "astral",
+        "a": "ascii",
+        "日": "cjk"
+      },
+      "canonical": "{\"a\":\"ascii\",\"日\":\"cjk\",\"😀\":\"astral\",\"\":\"bmp-private\"}",
+      "sha256": "d91bc8661735335e945816843537014f9601706bd0ab14619ca7c64d49d4a9f1"
+    },
+    {
+      "name": "string_escapes",
+      "value": {
+        "ctrl": "\b\f\n\r\t",
+        "slash": "a/b",
+        "del": ""
+      },
+      "canonical": "{\"ctrl\":\"\\b\\f\\n\\r\\t\",\"del\":\"\",\"slash\":\"a/b\"}",
+      "sha256": "a38c8dbda1d8664a84880dd5c193663f3b35aaa0ebf98096634492ba3a911049"
+    },
+    {
+      "name": "ints_and_bools",
+      "value": {
+        "t": true,
+        "f": false,
+        "n": null,
+        "i": 123456789012345,
+        "neg": -42
+      },
+      "canonical": "{\"f\":false,\"i\":123456789012345,\"n\":null,\"neg\":-42,\"t\":true}",
+      "sha256": "5bb7644d649e0c4d6d28a0362713a802a7228c81056ad9338624f8f6afb93462"
+    },
+    {
+      "name": "int_2_pow_53_plus_1",
+      "input": "9007199254740993",
+      "canonical": "9007199254740993",
+      "sha256": "a1c367c29158357e62a3ff5d3e800fb7698a22396439dbc0a9d4929322afd35d"
+    },
+    {
+      "name": "int_negative_big",
+      "input": "-123456789012345678901234567890",
+      "canonical": "-123456789012345678901234567890",
+      "sha256": "41ed20b82acfa7e85c02528fc0d56c7468ca49bcad010991b24eb909923b2269"
+    },
+    {
+      "name": "int_beyond_64_bit",
+      "input": "340282366920938463463374607431768211456",
+      "canonical": "340282366920938463463374607431768211456",
+      "sha256": "2bebd8c50579bb419bfa77966f212469b05d13e43bf0423daa2f9403bf5c26ff"
+    },
+    {
+      "name": "int_negative_zero",
+      "input": "-0",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "float_negative_zero",
+      "input": "-0.0",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "float_1e21",
+      "input": "1e21",
+      "canonical": "1e+21",
+      "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    {
+      "name": "float_1e_minus_7",
+      "input": "1e-7",
+      "canonical": "1e-7",
+      "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+    },
+    {
+      "name": "float_integral_forms",
+      "input": "[1.0,100.0,1e2,1E2,0.0,25e-1]",
+      "canonical": "[1,100,100,100,0,2.5]",
+      "sha256": "dde7d1cd76462d7a6e1b9f12093d82ef41f890974b5465a0379b3000dec55a3f"
+    },
+    {
+      "name": "int_vs_float_beyond_2_pow_63",
+      "input": "[9223372036854775808,9223372036854775808.0]",
+      "canonical": "[9223372036854775808,9223372036854776000]",
+      "sha256": "920486dd4b606da9277fc31325bc5dcabdd5859222fbf92d145259c9becc04e4"
+    },
+    {
+      "name": "float_extremes",
+      "input": "[5e-324,1.7976931348623157e308,1e23,123456789012345680000]",
+      "canonical": "[5e-324,1.7976931348623157e+308,1e+23,123456789012345680000]",
+      "sha256": "e3de16ec771c07bf8082f1afc0d1262ac9ebcfe4b75bf6e0da45907a9687aec2"
+    },
+    {
+      "name": "non_bmp_key_sort",
+      "value": {
+        "￿": 1,
+        "😀": 2,
+        "": 3,
+        "𐀀": 4
+      },
+      "canonical": "{\"𐀀\":4,\"😀\":2,\"\":3,\"￿\":1}",
+      "sha256": "227cddd7ea905569fcb9f00c7c847379d740d4ff9d50172faaf54c79ef3a62be"
+    },
+    {
+      "name": "control_characters_and_del",
+      "value": {
+        "s": "\u0001\u001f\b\f\n\r\t\"\\/  "
+      },
+      "canonical": "{\"s\":\"\\u0001\\u001f\\b\\f\\n\\r\\t\\\"\\\\/  \"}",
+      "sha256": "2b307ea1372150c9d04c8b1a3ae8f8eb8df15c14799b708f79a19aee925c062a"
+    },
+    {
+      "name": "empty_key",
+      "value": {
+        "": 1,
+        "a": 2
+      },
+      "canonical": "{\"\":1,\"a\":2}",
+      "sha256": "9cf535828d5dbc2d87d9c4c0b99d9e7308b5fdbd22aac02bac1d60f6ac9aa127"
+    }
+  ],
+  "reject": [
+    {
+      "name": "nan",
+      "construct": "NaN"
+    },
+    {
+      "name": "positive_infinity",
+      "construct": "Infinity"
+    },
+    {
+      "name": "negative_infinity",
+      "construct": "-Infinity"
+    },
+    {
+      "name": "number_overflowing_double",
+      "input": "1e999"
+    },
+    {
+      "name": "nul_in_string",
+      "input": "\"a\\u0000b\""
+    },
+    {
+      "name": "nul_in_key",
+      "input": "{\"a\\u0000b\":1}"
+    },
+    {
+      "name": "lone_high_surrogate",
+      "input": "\"\\ud800\""
+    },
+    {
+      "name": "lone_low_surrogate",
+      "input": "\"\\udc00\""
+    },
+    {
+      "name": "lone_surrogate_in_key",
+      "input": "{\"x\\ud83d\":1}"
+    },
+    {
+      "name": "reversed_surrogate_pair",
+      "input": "\"\\ude00\\ud83d\""
+    }
+  ],
+  "reject_description": "Each entry must be rejected: decoding `input` (JSON text) or building `construct` (the non-finite double named NaN, Infinity or -Infinity) and then canonicalizing must fail at some step, and no canonical text may be produced. A decoder that cannot even decode the text (for example one that refuses lone surrogates) satisfies the case."
+}

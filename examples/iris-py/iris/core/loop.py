@@ -1,0 +1,2023 @@
+"""The `drive()` state machine: lease, dispatch, run loop, execute passes, parking.
+
+`drive(session_id, input, deps, budget, deadline_at)` is synchronous, never sleeps and
+performs no I/O beyond the injected ports. One invocation is one step; waiting is
+persisted state (`turn.parked` / `turn.paused`) and the host re-invokes `drive()` on a
+wake, approval decision or new user message. See SPEC section 5.
+"""
+
+import base64
+import contextlib
+import json
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from enum import Enum
+from typing import Any, Protocol, cast
+
+from pydantic import TypeAdapter
+
+from iris.core.bridge import (
+    ABORT_DEADLINE,
+    ABORT_DELAY_PARK,
+    ABORT_LEASE_LOST,
+    ABORT_REPLAY_DIVERGED,
+    ABORT_UNCONFIRMED,
+    BridgeContext,
+    JournalBridge,
+    SessionLog,
+    unconfirmed_for,
+)
+from iris.core.canonical import (
+    SanitizeMark,
+    canonical_json,
+    json_value,
+    sanitize_json,
+    sanitize_mark,
+    sanitize_text,
+    sha256_hex,
+)
+from iris.core.errors import (
+    AbortPassError,
+    ConflictError,
+    IdempotentReplayError,
+    LeaseError,
+    ModelCallError,
+    ParkExecutionError,
+    UnsupportedAnchorError,
+)
+from iris.core.manifest import diff_manifest, render_runtime_update
+from iris.core.projection import project_to_messages
+from iris.core.protocols import (
+    ArtifactStore,
+    Clock,
+    IdGen,
+    Journal,
+    ModelClient,
+    ModelResult,
+    Sandbox,
+    Scheduler,
+    Summarizer,
+    ToolRegistry,
+)
+from iris.core.types import (
+    COMPACTION_ANCHOR_VERSION,
+    DEFAULT_HOST_FUNCTIONS,
+    ApprovalDecided,
+    ApprovalDecision,
+    ApprovalRequestedEvent,
+    ApprovalSuperseded,
+    ArtifactRef,
+    AssistantMessage,
+    Cancel,
+    CancelRequested,
+    ChatMessage,
+    ChatRequest,
+    ClientStreamEvent,
+    CompactionRecord,
+    Completed,
+    ExecBudget,
+    ExecLimits,
+    ExecuteResultRecord,
+    ExecuteStatus,
+    Failed,
+    FunctionDef,
+    GenerationAborted,
+    Input,
+    InputRejected,
+    JournalRecord,
+    LeaseToken,
+    LlmRequest,
+    LlmResponse,
+    Manifest,
+    ModelEvent,
+    ModelTextDelta,
+    NoOp,
+    Outcome,
+    Parked,
+    ParkReason,
+    Principal,
+    ReplayDiverged,
+    ResumeDelay,
+    RunCounters,
+    RuntimeUpdate,
+    SafeStr,
+    SandboxContext,
+    Sanitizing,
+    SessionBusy,
+    SessionCreated,
+    StepCompleted,
+    StepPending,
+    StepStarted,
+    StepUnconfirmed,
+    TextDelta,
+    ToolCall,
+    ToolCompletedEvent,
+    ToolDef,
+    ToolParked,
+    ToolParkedEvent,
+    TurnDone,
+    TurnDoneEvent,
+    TurnDoneRecord,
+    TurnFailed,
+    TurnFailedEvent,
+    TurnFailedRecord,
+    TurnParked,
+    TurnParkedEvent,
+    TurnParkedRecord,
+    TurnPaused,
+    Unconfirmed,
+    Usage,
+    UserMessage,
+    UserMessageRecord,
+    WakeConsumed,
+    format_timestamp,
+)
+
+APPROVAL_DEFAULT_TTL_S = 24 * 60 * 60.0
+EARLY_WAKE_TOLERANCE_S = 2.0
+DEFAULT_MESSAGE_ID_HORIZON = 256
+"""Accepted message ids carried past a compaction anchor for at-least-once dedupe."""
+MAX_ITERATIONS = 1000
+PREVIEW_CHARS = 1024
+FORK_CLOSED = "fork_closed_inherited_run"
+"""Error and code of the turn.failed that closes a run a fork inherited."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelConfig:
+    """Wire model settings for the frozen request prefix."""
+
+    model: str
+    temperature: float | None = None
+    max_tokens: int | None = None
+
+
+class CompactionPolicy(Protocol):
+    """Pluggable trigger deciding when to append a compaction record."""
+
+    def should_compact(self, records: list[JournalRecord], messages: list[ChatMessage]) -> bool:
+        """Return True when the projected history should be compacted."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class TokenThresholdPolicy:
+    """Compact when approximate projected tokens exceed a threshold."""
+
+    threshold: int = 2000
+
+    def should_compact(self, _records: list[JournalRecord], messages: list[ChatMessage]) -> bool:
+        """Approximate tokens as characters / 4, stopping once the threshold is met."""
+        chars = 0
+        for message in messages:
+            chars += len(message.content or "")
+            for call in message.tool_calls or []:
+                chars += len(call.function.arguments)
+            if chars // 4 >= self.threshold:
+                return True
+        return chars // 4 >= self.threshold
+
+
+@dataclass(frozen=True, slots=True)
+class DriveDeps:
+    """Every port and configuration value one `drive()` invocation needs."""
+
+    journal: Journal
+    sandbox: Sandbox
+    registry: ToolRegistry
+    model: ModelClient
+    artifacts: ArtifactStore
+    clock: Clock
+    ids: IdGen
+    summarizer: Summarizer | None = None
+    scheduler: Scheduler | None = None
+    system_prompt: str = ""
+    model_config: ModelConfig = ModelConfig(model="mock/model")
+    approval_ttl_s: float = APPROVAL_DEFAULT_TTL_S
+    compaction_policy: CompactionPolicy | None = None
+    message_id_horizon: int = DEFAULT_MESSAGE_ID_HORIZON
+    audit_requests: bool = False
+    """Also store each full wire request in the ArtifactStore."""
+    agent_id: str | None = None
+    crash_hook: Callable[[str, str], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Park:
+    """The currently active park (approval, delay or deadline).
+
+    SPEC §5.7.
+    """
+
+    reason: str
+    wake_id: str
+    wake_at: str | None
+    call_id: str | None
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class _State:
+    """Derived session state from the latest compaction anchor plus tail records.
+
+    `counters` are the open run's cumulative budget counters, seeded from the
+    compaction anchor so they survive compaction.
+
+    SPEC §5.1.
+    """
+
+    announced: Manifest
+    open_run: str | None
+    park: _Park | None
+    cancelled: bool
+    counters: RunCounters = field(default_factory=RunCounters)
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingCall:
+    """An execute tool call with no execute.result yet."""
+
+    assistant: AssistantMessage
+    call: ToolCall
+
+
+@dataclass(slots=True)
+class _StateTracker:
+    """Incremental fold of tail records into _State.
+
+    The session state is derived once at entry and then updated only from newly
+    appended records, so a drive never refolds the whole rehydrated log per loop
+    iteration.
+
+    SPEC §5.1.
+    """
+
+    announced: Manifest
+    open_run: str | None
+    park: _Park | None
+    cancelled: bool
+    llm_turns: int = 0
+    cost_usd: float = 0.0
+    delay_parks: int = 0
+    attempts: dict[str, int] = field(default_factory=dict)
+    deadline_pauses: int = 0
+    index: int = 0
+
+    @classmethod
+    def from_anchor(
+        cls, anchor: CompactionRecord | None, records: list[JournalRecord]
+    ) -> "_StateTracker":
+        """Seed from a compaction anchor (manifest, counters) and fold the tail."""
+        tracker = cls(
+            announced=anchor.manifest_snapshot if anchor is not None else Manifest(),
+            # The anchor is written mid-run, so it names the run even with an empty tail.
+            open_run=anchor.run_id if anchor is not None else None,
+            park=None,
+            cancelled=False,
+        )
+        if anchor is not None and anchor.run_counters is not None:
+            tracker._load(anchor.run_counters)
+        tracker.update(records)
+        return tracker
+
+    def update(self, records: list[JournalRecord]) -> _State:
+        """Fold records appended since the last update and return the current state."""
+        for record in records[self.index :]:
+            self._fold(record)
+        self.index = len(records)
+        return self.state()
+
+    def state(self) -> _State:
+        """Snapshot the folded state (one small model built per loop iteration)."""
+        return _State(
+            announced=self.announced,
+            open_run=self.open_run,
+            park=self.park,
+            cancelled=self.cancelled,
+            counters=RunCounters(
+                llm_turns=self.llm_turns,
+                cost_usd=self.cost_usd,
+                delay_parks=self.delay_parks,
+                attempts=dict(self.attempts),
+                deadline_pauses=self.deadline_pauses,
+            ),
+        )
+
+    def _load(self, counters: RunCounters) -> None:
+        """Replace the folded counters from a checkpoint record."""
+        self.llm_turns = counters.llm_turns
+        self.cost_usd = counters.cost_usd
+        self.delay_parks = counters.delay_parks
+        self.attempts = dict(counters.attempts)
+        self.deadline_pauses = counters.deadline_pauses
+
+    def _reset(self) -> None:
+        """Start counting a new run."""
+        self.llm_turns = 0
+        self.cost_usd = 0.0
+        self.delay_parks = 0
+        self.attempts = {}
+        self.deadline_pauses = 0
+
+    def _fold(self, record: JournalRecord) -> None:
+        """Apply one record to manifest, run, park, cancel and counter state."""
+        self.announced = _announced_after(self.announced, record)
+        if isinstance(record, UserMessageRecord):
+            self.open_run, self.park, self.cancelled = record.run_id, None, False
+            self._reset()
+            return
+        if isinstance(record, (TurnDoneRecord, TurnFailedRecord)):
+            if self.open_run is None or record.run_id in (None, self.open_run):
+                self.open_run, self.park, self.cancelled = None, None, False
+            return
+        self.park = _park_after(self.park, record)
+        if isinstance(record, CancelRequested) and self.open_run is not None:
+            self.cancelled = True
+        self.open_run = _run_after(self.open_run, record)
+        self._fold_counters(record)
+
+    def _fold_counters(self, record: JournalRecord) -> None:
+        """Accumulate per-run budget counters in place, honoring anchor checkpoints."""
+        if isinstance(record, CompactionRecord) and record.run_counters is not None:
+            self._load(record.run_counters)
+        elif isinstance(record, LlmRequest):
+            self.llm_turns += 1
+            if record.turn is not None:
+                key = str(record.turn)
+                self.attempts[key] = max(self.attempts.get(key, 0), record.attempt)
+        elif isinstance(record, LlmResponse):
+            cost = record.cost_usd if math.isfinite(record.cost_usd) else math.inf
+            cost = max(cost, 0.0)
+            self.cost_usd += cost
+            self.deadline_pauses = 0
+        elif isinstance(record, TurnParkedRecord) and record.reason == "delay":
+            self.delay_parks += 1
+        elif isinstance(record, TurnPaused):
+            self.deadline_pauses += 1
+        elif isinstance(record, (StepCompleted, StepUnconfirmed, StepPending, ExecuteResultRecord)):
+            self.deadline_pauses = 0
+
+
+@dataclass(slots=True)
+class _Drive:
+    """Shared context threaded through one drive() invocation.
+
+    SPEC §5.1.
+    """
+
+    log: SessionLog
+    deps: DriveDeps
+    budget: ExecBudget
+    deadline_at: datetime | None
+    session_id: str
+    anchor: CompactionRecord | None = None
+    tracker: _StateTracker | None = None
+    principals: dict[str, Principal] | None = None
+    call_seq: int | None = None
+    """Number of the next tool-call id, once something needed it."""
+    anchor_index: int | None = None
+    system_prompt: str | None = None
+
+    def principal(self, run_id: str) -> Principal:
+        """Cached principal of a run (from its user.message record or the anchor)."""
+        cache = self.principals if self.principals is not None else {}
+        self.principals = cache
+        if run_id not in cache:
+            found = _run_principal(self, run_id)
+            cache[run_id] = found or _principal(self.log.user_messages, run_id)
+        return cache[run_id]
+
+
+# --------------------------------------------------------------------------- entry
+
+
+_SAFE_STR = TypeAdapter(SafeStr)
+
+
+def drive(
+    session_id: str,
+    input: Input,  # noqa: A002  # name fixed by the SPEC signature
+    deps: DriveDeps,
+    budget: ExecBudget | None = None,
+    deadline_at: datetime | None = None,
+) -> Outcome:
+    """Run one synchronous step of the iris state machine.
+
+    Acquires the fenced session lease, rehydrates from the latest compaction,
+    dispatches `input`, then runs LLM turns and execute passes until the run
+    finishes, parks or fails. Never sleeps, never owns timers.
+
+    Args:
+        session_id: Durable session to drive.
+        input: Tagged Input union member (user message, approval, wake, cancel).
+        deps: Ports and configuration for this invocation.
+        budget: Execution budget; ExecBudget defaults when omitted.
+        deadline_at: Optional aware UTC deadline after which the turn pauses.
+
+    Returns:
+        A TurnDone, TurnParked, TurnFailed, SessionBusy, NoOp or InputRejected outcome.
+
+    Raises:
+        pydantic.ValidationError: The session id contains NUL or a lone surrogate
+            (the edge adapter maps invalid input to a 400 before calling drive).
+
+    SPEC §5.1.
+    """
+    session_id = _SAFE_STR.validate_python(session_id)
+    effective_budget = budget if budget is not None else ExecBudget()
+    now = deps.clock.now()
+    ttl_s = 300.0
+    if deadline_at is not None:
+        ttl_s = max((deadline_at - now).total_seconds(), 0.0) + 5.0
+    try:
+        token = deps.journal.acquire_lease(session_id, ttl_s, now)
+    except LeaseError:
+        return SessionBusy(session_id=session_id, reason="lease_held")
+    try:
+        return _drive_locked(
+            session_id, input, deps, effective_budget, deadline_at, lease_token=token
+        )
+    except ConflictError as exc:
+        return SessionBusy(
+            session_id=session_id, reason=f"conflict:{exc.expected_offset}!={exc.actual_offset}"
+        )
+    except IdempotentReplayError:
+        # A fenced worker's append was answered as another worker's replay: it no
+        # longer owns the session, so this invocation is classified as busy.
+        return SessionBusy(session_id=session_id, reason="lease_lost")
+    except LeaseError:
+        return SessionBusy(session_id=session_id, reason="lease_lost")
+    finally:
+        with contextlib.suppress(LeaseError):
+            deps.journal.release_lease(session_id, token)
+
+
+def _drive_locked(  # noqa: PLR0913  # session identity + deps + budget + deadline + lease
+    session_id: str,
+    user_input: Input,
+    deps: DriveDeps,
+    budget: ExecBudget,
+    deadline_at: datetime | None,
+    *,
+    lease_token: LeaseToken,
+) -> Outcome:
+    """Body of drive() while the lease is held.
+
+    SPEC §5.1.
+    """
+    now = deps.clock.now()
+    now_ts = format_timestamp(now)
+    rehydration = deps.journal.read_from_latest_compaction(session_id)
+    log = SessionLog(
+        deps.journal,
+        session_id=session_id,
+        lease_token=lease_token,
+        records=list(rehydration.records),
+        tail_offset=rehydration.tail_offset,
+        now_ts=now_ts,
+    )
+    anchor = rehydration.compaction
+    if anchor is not None and not _readable(anchor):
+        raise UnsupportedAnchorError(session_id, anchor.anchor_version)
+    empty = anchor is None and not rehydration.records and rehydration.tail_offset == 0
+    if empty and not isinstance(user_input, UserMessage):
+        return NoOp(session_id=session_id, reason="unknown_session")
+    tracker = _StateTracker.from_anchor(anchor, log.records)
+    state = tracker.state()
+    log.run_id = state.open_run
+    context = _Drive(
+        log,
+        deps,
+        budget,
+        deadline_at,
+        session_id,
+        anchor,
+        tracker=tracker,
+    )
+    _close_inherited_run(context, state)
+    state = tracker.update(log.records)
+    log.run_id = state.open_run
+    outcome = _dispatch_input(context, state, user_input, now)
+    if outcome is not None:
+        return _announce_park(outcome, state.park)
+    return _run_loop(context)
+
+
+def _readable(anchor: CompactionRecord) -> bool:
+    """True for the current anchor version carrying everything that version promises."""
+    return (
+        anchor.anchor_version == COMPACTION_ANCHOR_VERSION
+        and anchor.system_prompt is not None
+        and anchor.next_call_seq is not None
+    )
+
+
+def _announce_park(outcome: Outcome, park: _Park | None) -> Outcome:
+    """Put the active park on a NoOp (which appended nothing, so it still holds)."""
+    if not isinstance(outcome, NoOp) or park is None:
+        return outcome
+    return NoOp(
+        session_id=outcome.session_id,
+        reason=outcome.reason,
+        park_reason=cast("ParkReason", park.reason),
+        wake_id=park.wake_id,
+        wake_at=park.wake_at,
+    )
+
+
+# --------------------------------------------------------------------------- state
+
+
+def _announced_after(announced: Manifest, record: JournalRecord) -> Manifest:
+    """Update the announced manifest from session.created / runtime.update records."""
+    if isinstance(record, SessionCreated):
+        return record.manifest
+    if isinstance(record, RuntimeUpdate):
+        return record.announced_manifest
+    return announced
+
+
+def _run_after(open_run: str | None, record: JournalRecord) -> str | None:
+    """Recover an open run from mid-run records after a compaction cut."""
+    if open_run is not None or record.run_id is None or record.run_id == "":
+        return open_run
+    mid_run = (
+        LlmRequest,
+        AssistantMessage,
+        StepStarted,
+        StepPending,
+        StepUnconfirmed,
+        ToolParked,
+    )
+    if isinstance(record, mid_run) or record.type in ("turn.parked", "turn.paused"):
+        return record.run_id
+    return open_run
+
+
+def _park_after(park: _Park | None, record: JournalRecord) -> _Park | None:
+    """Apply one record to the active park fence."""
+    if isinstance(record, (TurnParkedRecord, TurnPaused)):
+        return _Park(
+            reason=record.reason,
+            wake_id=record.wake_id,
+            wake_at=getattr(record, "wake_at", None),
+            call_id=getattr(record, "call_id", None),
+            offset=record.offset or 0,
+        )
+    if isinstance(record, WakeConsumed):
+        return None if park and park.wake_id == record.wake_id else park
+    if isinstance(record, (ApprovalDecided, ApprovalSuperseded)):
+        return None if park and park.call_id == record.call_id else park
+    if isinstance(record, (CancelRequested, UserMessageRecord, TurnDoneRecord, TurnFailedRecord)):
+        return None
+    return park
+
+
+# --------------------------------------------------------------------------- dispatch
+
+
+def _dispatch_input(d: _Drive, state: _State, user_input: Input, now: datetime) -> Outcome | None:
+    """Handle the incoming input; return an Outcome or None to enter the run loop.
+
+    SPEC §5.2.
+    """
+    # An anchor at the tail leaves no records to rehydrate; the session still exists.
+    if d.anchor is None and not d.log.records and isinstance(user_input, UserMessage):
+        return _start_session(d, user_input)
+    if isinstance(user_input, UserMessage):
+        return _on_user_message(d, state, user_input)
+    if isinstance(user_input, ResumeDelay):
+        return _on_resume_delay(d, state, user_input, now)
+    if isinstance(user_input, ApprovalDecision):
+        return _on_approval(d, state, user_input, now)
+    return _on_cancel(d, state, user_input)
+
+
+def _start_session(d: _Drive, message: UserMessage) -> None:
+    """Create the session and its first run in one atomic append.
+
+    SPEC §5.2.
+    """
+    run_id = d.deps.ids.new_id("run")
+    d.log.run_id = run_id
+    created = SessionCreated(
+        session_id=d.session_id,
+        manifest=d.deps.registry.manifest(),
+        system_prompt=d.deps.system_prompt,
+        principal=message.principal,
+        model=d.deps.model_config.model,
+        agent_id=d.deps.agent_id,
+    )
+    record = UserMessageRecord(
+        principal=message.principal,
+        text=message.text,
+        attachments=message.attachments,
+        run_id=run_id,
+        message_id=message.message_id,
+        session_id=d.session_id,
+        sanitized=message.mark.sanitized,
+        raw_sha256=message.mark.raw_sha256,
+    )
+    d.log.append([created, record], key="session.start")
+
+
+class _NotADuplicate(Enum):
+    """Sentinel type: the message_id has not been accepted before."""
+
+    TOKEN = 0
+
+
+_NOT_A_DUPLICATE = _NotADuplicate.TOKEN
+
+
+def _on_user_message(d: _Drive, state: _State, message: UserMessage) -> Outcome | None:
+    """Supersede any park, then append the new user message with a fresh run.
+
+    At-least-once delivery is handled here, for messages with a message_id only
+    (without one every message starts a new run):
+      - a redelivery of the message that owns an open run with no park (the previous
+        worker crashed mid-pass) resumes that run instead of starting a new one;
+      - a redelivery of the message that owns a deadline-paused run resumes it and
+        retires the pause's wake, so a scheduled continuation becomes stale;
+      - any other redelivery of an accepted message_id is a NoOp. In particular an
+        approval or delay park is waiting on its decision or wake: resuming it would
+        execute the same step again and park it twice.
+
+    SPEC §5.2.
+    """
+    if message.message_id is not None:
+        duplicate = _on_duplicate_message(d, state, message.message_id)
+        if duplicate is not _NOT_A_DUPLICATE:
+            return duplicate
+    records: list[JournalRecord] = []
+    park = state.park
+    if park is not None and park.reason == "approval" and park.call_id is not None:
+        records.append(ApprovalSuperseded(call_id=park.call_id, reason="user_message"))
+    elif park is not None:
+        records.append(WakeConsumed(wake_id=park.wake_id, reason="superseded"))
+    run_id = d.deps.ids.new_id("run")
+    abandoned, events = _unconfirm_in_flight(d, state.open_run)
+    records.extend(abandoned)
+    records.append(
+        UserMessageRecord(
+            principal=message.principal,
+            text=message.text,
+            attachments=message.attachments,
+            run_id=run_id,
+            message_id=message.message_id,
+            session_id=d.session_id,
+            sanitized=message.mark.sanitized,
+            raw_sha256=message.mark.raw_sha256,
+        )
+    )
+    d.log.run_id = run_id
+    d.log.append(records, events, key=f"user.message:{run_id}")
+    return None
+
+
+def _on_duplicate_message(
+    d: _Drive, state: _State, message_id: str
+) -> Outcome | _NotADuplicate | None:
+    """Classify a message_id: unseen, resume of its run (None) or NoOp.
+
+    SPEC §5.2.
+    """
+    park = state.park
+    resumable_run = state.open_run if park is None or park.reason == "deadline" else None
+    for record in d.log.user_messages:
+        if record.message_id == message_id:
+            if resumable_run is None or record.run_id != resumable_run:
+                return _noop(d, "duplicate_message")
+            return _resume_redelivered(d, park)
+    anchor = d.anchor
+    if anchor is None or (
+        message_id != anchor.open_run_message_id and message_id not in anchor.recent_message_ids
+    ):
+        return _NOT_A_DUPLICATE
+    # Compacted mid-run: only the id recorded as the anchor's open run resumes it.
+    owns_run = (
+        resumable_run is not None
+        and anchor.run_id == resumable_run
+        and anchor.open_run_message_id == message_id
+    )
+    return _resume_redelivered(d, park) if owns_run else _noop(d, "duplicate_message")
+
+
+def _resume_redelivered(d: _Drive, park: _Park | None) -> None:
+    """Retire a deadline pause's wake before a redelivery resumes its run."""
+    if park is not None:
+        _consume_deadline_wake(d, park)
+
+
+def _consume_deadline_wake(d: _Drive, park: _Park) -> None:
+    """Journal that a deadline pause was resumed; its wake_id is stale from now on."""
+    d.log.append([WakeConsumed(wake_id=park.wake_id, reason="deadline")], key="wake.deadline")
+
+
+def _noop(d: _Drive, reason: str) -> NoOp:
+    """Build a NoOp outcome for this session."""
+    return NoOp(session_id=d.session_id, reason=reason)
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    """Parse an RFC 3339 timestamp; one without a timezone is read as UTC."""
+    if value is None or value == "":
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def _on_resume_delay(d: _Drive, state: _State, wake: ResumeDelay, now: datetime) -> Outcome | None:
+    """Validate a wake_id against the active park and consume or re-park it.
+
+    SPEC §5.7.
+    """
+    park = state.park
+    if state.open_run is None:
+        return _noop(d, "stale_wake")
+    if park is None:
+        return _recover_wake(d, state.open_run, wake)
+    if park.wake_id != wake.wake_id:
+        return _noop(d, "stale_wake")
+    return _resume_park(d, park, now)
+
+
+def _resume_park(d: _Drive, park: _Park, now: datetime) -> Outcome | None:
+    """Consume a matching wake for an approval, delay or deadline park.
+
+    SPEC §5.7.
+    """
+    if park.reason == "approval":
+        return _resume_approval_wake(d, park, now)
+    if park.reason == "delay":
+        wake_at = _parse_ts(park.wake_at)
+        if wake_at is not None and wake_at - now > timedelta(seconds=EARLY_WAKE_TOLERANCE_S):
+            return TurnParked(
+                reason="delay",
+                wake_id=park.wake_id,
+                wake_at=park.wake_at,
+                session_id=d.session_id,
+            )
+        d.log.append([WakeConsumed(wake_id=park.wake_id, reason="delay")], key="wake.delay")
+        return None
+    _consume_deadline_wake(d, park)
+    return None
+
+
+def _resume_approval_wake(d: _Drive, park: _Park, now: datetime) -> Outcome | None:
+    """A wake for an approval park only matters once the approval expired.
+
+    SPEC §5.7.
+    """
+    expires = _parse_ts(park.wake_at)
+    if expires is None or now < expires:
+        return TurnParked(
+            reason="approval",
+            wake_id=park.wake_id,
+            wake_at=park.wake_at,
+            call_id=park.call_id,
+            session_id=d.session_id,
+        )
+    d.log.append(
+        [
+            ApprovalDecided(
+                call_id=park.call_id or "",
+                decision="rejected",
+                decided_at=format_timestamp(now),
+                reason="expired",
+            )
+        ],
+        key="approval.expired",
+    )
+    return None
+
+
+def _on_approval(
+    d: _Drive, state: _State, decision: ApprovalDecision, now: datetime
+) -> Outcome | None:
+    """Validate, authorize and record an approval decision.
+
+    SPEC §5.7.
+    """
+    park = state.park
+    if park is None:
+        run_id = state.open_run
+        if run_id is None or not _recovers_decision(d, run_id, decision.call_id):
+            return _noop(d, "stale_approval")
+        return None
+    if park.reason != "approval" or park.call_id != decision.call_id or state.open_run is None:
+        return _noop(d, "stale_approval")
+    expires = _parse_ts(park.wake_at)
+    if expires is not None and now >= expires:
+        d.log.append(
+            [
+                ApprovalDecided(
+                    call_id=decision.call_id,
+                    decision="rejected",
+                    decided_at=format_timestamp(now),
+                    reason="expired",
+                )
+            ],
+            key="approval.expired",
+        )
+        return None
+    parked = d.log.tool_parked.get(decision.call_id)
+    required = parked.required_scope if parked is not None else None
+    if required is not None and required not in decision.approver.scopes:
+        return InputRejected(
+            code="forbidden", error="approver lacks required scope", session_id=d.session_id
+        )
+    d.log.append(
+        [
+            ApprovalDecided(
+                call_id=decision.call_id,
+                decision="approved" if decision.approved else "rejected",
+                decided_at=format_timestamp(now),
+                approver=decision.approver,
+                reason=decision.reason,
+                sanitized=decision.mark.sanitized,
+                raw_sha256=decision.mark.raw_sha256,
+            )
+        ],
+        key=f"approval:{decision.call_id}",
+    )
+    return None
+
+
+def _recover_wake(d: _Drive, run_id: str, wake: ResumeDelay) -> Outcome | None:
+    """At-least-once: recover from a worker that died after the wait was cleared.
+
+    A wake whose approval park was cleared by a committed decision recovers the
+    run like the redelivered decision does. A consumed delay or deadline wake
+    resumes the open, unparked run only while it belongs to the run's most recent
+    park, so a replayed wake of an earlier pause never attaches to a later one.
+    Nothing is appended for the repeat.
+
+    SPEC §5.7.
+    """
+    parked = d.log.tool_parked_by_wake.get(wake.wake_id)
+    if parked is not None:
+        if not _recovers_decision(d, run_id, parked.call_id):
+            return _noop(d, "stale_wake")
+        return None
+    if _latest_wake_id(d, run_id) != wake.wake_id:
+        return _noop(d, "stale_wake")
+    return None
+
+
+def _latest_wake_id(d: _Drive, run_id: str) -> str | None:
+    """Wake id of the run's most recent park or pause.
+
+    A park behind a compaction anchor is named by the anchor.
+    """
+    for record in reversed(d.log.records):
+        if isinstance(record, (TurnParkedRecord, TurnPaused)) and record.run_id == run_id:
+            return record.wake_id
+    if d.anchor is None or d.anchor.run_id != run_id:
+        return None
+    return d.anchor.open_run_wake_id
+
+
+def _recovers_decision(d: _Drive, run_id: str, call_id: str) -> bool:
+    """True when `call_id` is the decided call of the run's latest approval park.
+
+    The caller has already established that the run is open and unparked, so the
+    worker died after the decision committed. A decision of an earlier park or of
+    another run never qualifies. A park behind a compaction anchor is named by the
+    anchor, so no full read is needed.
+    """
+    for park in reversed(d.log.turn_parks):
+        if park.reason == "approval" and park.run_id == run_id:
+            return park.call_id == call_id and call_id in d.log.approval_decisions
+    return _anchored_approval(d, run_id) == call_id
+
+
+def _anchored_approval(d: _Drive, run_id: str) -> str | None:
+    """Latest approval call of a run as carried by the anchor, if it names that run."""
+    if d.anchor is None or d.anchor.run_id != run_id:
+        return None
+    return d.anchor.open_run_approval_call_id
+
+
+def _latest_approval_call(d: _Drive, run_id: str) -> str | None:
+    """Call id of the run's latest approval park, for the next anchor."""
+    for park in reversed(d.log.turn_parks):
+        if park.reason == "approval" and park.run_id == run_id:
+            return park.call_id
+    return _anchored_approval(d, run_id)
+
+
+def _step_index(step_key: str) -> int:
+    """Parse the sequential tool-call index out of a `{run}.t{turn}.c{n}` step key."""
+    try:
+        return int(step_key.rsplit(".c", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+# --------------------------------------------------------------------------- fork
+
+
+def _run_origin(d: _Drive, run_id: str) -> str | None:
+    """Session the run was started in (another one for a run a fork inherited)."""
+    for record in reversed(d.log.user_messages):
+        if record.run_id == run_id:
+            return record.session_id
+    if d.anchor is not None and d.anchor.run_id == run_id:
+        return d.anchor.open_run_session_id
+    return None
+
+
+def _close_inherited_run(d: _Drive, state: _State) -> None:
+    """Close a run a fork inherited mid-flight, without executing any of it.
+
+    The parent session still owns that run, so the fork supersedes its approvals,
+    retires its wake and answers its unfinished execute calls in one append.
+
+    SPEC §5.2.
+    """
+    run_id = state.open_run
+    if run_id is None or _run_origin(d, run_id) in (None, d.session_id):
+        return
+    abandoned, events = _unconfirm_in_flight(d, run_id)
+    marked = {record.step_key: record.unconfirmed for record in abandoned}
+    records: list[JournalRecord] = [*abandoned]
+    records.extend(
+        ApprovalSuperseded(call_id=parked.call_id, reason="fork_parent_in_flight")
+        for parked in d.log.tool_parked.values()
+        if parked.run_id == run_id and not _settled(d.log, parked.step_key)
+    )
+    park = state.park
+    if park is not None and park.reason != "approval":
+        records.append(WakeConsumed(wake_id=park.wake_id, reason="fork_parent_in_flight"))
+    records.extend(
+        ExecuteResultRecord(
+            tool_call_id=call.id,
+            content=canonical_json(_forked_result(d.log, call.id, marked)),
+            status="error",
+        )
+        for call in _unanswered_calls(d.log, run_id)
+    )
+    records.append(TurnFailedRecord(error=FORK_CLOSED, code=FORK_CLOSED))
+    events.append(TurnFailedEvent(error=FORK_CLOSED, code=FORK_CLOSED))
+    d.log.append(records, events, key="fork.close")
+
+
+def _settled(log: SessionLog, step_key: str) -> bool:
+    """True when the step has a terminal record."""
+    return any(
+        isinstance(record, (StepCompleted, StepUnconfirmed))
+        for record in log.step_records.get(step_key, [])
+    )
+
+
+def _open_steps(log: SessionLog, pass_id: str) -> list[tuple[str, list[JournalRecord]]]:
+    """Steps of one execute call that have no completed result, in call order."""
+    keys = sorted(log.step_keys_by_pass.get(pass_id, set()), key=_step_index)
+    return [
+        (step_key, log.step_records[step_key])
+        for step_key in keys
+        if not any(isinstance(record, StepCompleted) for record in log.step_records[step_key])
+    ]
+
+
+def _unconfirm_in_flight(
+    d: _Drive, run_id: str | None, pass_id: str | None = None, reason: str = "run_abandoned"
+) -> tuple[list[StepUnconfirmed], list[ClientStreamEvent]]:
+    """Mark the unsafe in-flight steps of a run, or of one execute pass, unconfirmed.
+
+    A run is scanned whole: a failed pass answers its call but can leave a step in
+    flight. Nothing is appended here; the caller commits the records and events
+    together with whatever ends the run or aborts the pass.
+
+    SPEC §5.5.
+    """
+    records: list[StepUnconfirmed] = []
+    events: list[ClientStreamEvent] = []
+    assistants = d.log.assistant_messages_by_run.get(run_id or "", [])
+    passes = [pass_id] if pass_id is not None else [c.id for a in assistants for c in a.tool_calls]
+    for call_id in dict.fromkeys(passes):
+        for step_key, journaled in _open_steps(d.log, call_id):
+            attempts = [r for r in journaled if isinstance(r, (StepStarted, StepPending))]
+            if any(isinstance(r, StepUnconfirmed) for r in journaled) or not attempts:
+                continue
+            started = attempts[-1]
+            spec = d.deps.registry.get_tool(started.tool)
+            if not isinstance(started, StepStarted) or (spec and spec.policy.replay == "safe"):
+                continue
+            records.append(
+                StepUnconfirmed(
+                    step_key=step_key,
+                    tool=started.tool,
+                    args_hash=started.args_hash,
+                    unconfirmed=unconfirmed_for(d.deps.registry, step_key, started.tool),
+                    reason=reason,
+                    pass_id=call_id,
+                    run_id=run_id,
+                )
+            )
+            events.append(
+                ToolCompletedEvent(step_key=step_key, tool=started.tool, status="unconfirmed")
+            )
+    return records, events
+
+
+def _close_run(
+    d: _Drive,
+    run_id: str | None,
+    terminal: TurnDoneRecord | TurnFailedRecord,
+    key: str,
+    before: Sequence[JournalRecord] = (),
+) -> None:
+    """Append a run's turn.done / turn.failed, leaving no unsafe step unmarked."""
+    abandoned, events = _unconfirm_in_flight(d, run_id)
+    event = (
+        TurnDoneEvent(stop_reason=terminal.stop_reason)
+        if isinstance(terminal, TurnDoneRecord)
+        else TurnFailedEvent(error=terminal.error, code=terminal.code)
+    )
+    d.log.append([*before, *abandoned, terminal], [*events, event], key=key)
+
+
+def _forked_result(
+    log: SessionLog, pass_id: str, marked: dict[str, Unconfirmed]
+) -> dict[str, object]:
+    """Tool result of a call the parent had in flight, naming its unfinished steps."""
+    in_flight: list[dict[str, object]] = []
+    for step_key, records in _open_steps(log, pass_id):
+        tools = [
+            record.tool
+            for record in records
+            if isinstance(record, (StepStarted, StepPending, StepUnconfirmed, ToolParked))
+        ]
+        stored = [r.unconfirmed for r in records if isinstance(r, StepUnconfirmed)]
+        unconfirmed = stored[-1] if stored else marked.get(step_key)
+        entry = {} if unconfirmed is None else unconfirmed.model_dump(mode="json")
+        in_flight.append({**entry, "step_key": step_key, "tool": tools[-1]})
+    return {
+        "status": "superseded",
+        "code": "forked_in_flight",
+        "detail": (
+            "The parent session had this call in flight when it was forked. It is not run "
+            "here, and nothing the parent did has been rolled back."
+        ),
+        "in_flight": in_flight,
+    }
+
+
+def _on_cancel(d: _Drive, state: _State, cancel: Cancel) -> Outcome | None:
+    """Cancel a parked or open run: fence the park and finish the run.
+
+    SPEC §5.2.
+    """
+    if state.park is None and state.open_run is None:
+        return NoOp(session_id=d.session_id, reason="idle")
+    records: list[JournalRecord] = [
+        CancelRequested(
+            principal=cancel.principal,
+            reason=cancel.reason,
+            sanitized=cancel.mark.sanitized,
+            raw_sha256=cancel.mark.raw_sha256,
+        )
+    ]
+    if state.park is not None:
+        if state.park.reason == "approval" and state.park.call_id is not None:
+            records.append(ApprovalSuperseded(call_id=state.park.call_id, reason="cancel"))
+        else:
+            records.append(WakeConsumed(wake_id=state.park.wake_id, reason="cancel"))
+    _close_run(
+        d,
+        state.open_run,
+        TurnDoneRecord(stop_reason="cancelled"),
+        "cancel",
+        before=records,
+    )
+    return TurnDone(stop_reason="cancelled", session_id=d.session_id)
+
+
+# --------------------------------------------------------------------------- run loop
+
+
+def _run_loop(d: _Drive) -> Outcome:
+    """Alternate LLM turns and execute passes until an Outcome is produced.
+
+    SPEC §5.3.
+    """
+    tracker = d.tracker
+    if tracker is None:
+        return TurnFailed(
+            error="drive is missing its state tracker", code="internal", session_id=d.session_id
+        )
+    for _ in range(MAX_ITERATIONS):
+        state = tracker.update(d.log.records)
+        if state.open_run is not None:
+            d.log.run_id = state.open_run
+        outcome = _pre_checks(d, state)
+        if outcome is not None:
+            return outcome
+        before = d.log.tail_offset
+        pending = _pending_execute_call(d.log, state.open_run)
+        if pending is not None:
+            outcome = _execute_pass(d, state, pending)
+        elif _answered(d.log, state.open_run):
+            # The worker died between the final answer and turn.done.
+            outcome = _finish_run(d)
+        else:
+            outcome = _llm_turn(d, state)
+        if outcome is not None:
+            return outcome
+        if d.log.tail_offset == before:
+            return TurnFailed(error="drive stalled", code="internal", session_id=d.session_id)
+    return TurnFailed(error="iteration limit exceeded", code="internal", session_id=d.session_id)
+
+
+def _pre_checks(d: _Drive, state: _State) -> Outcome | None:
+    """Cancel and deadline fences checked before every LLM call / execute pass.
+
+    SPEC §5.3.
+    """
+    if state.cancelled and state.open_run is not None:
+        _close_run(
+            d,
+            state.open_run,
+            TurnDoneRecord(stop_reason="cancelled"),
+            "turn.cancelled",
+        )
+        return TurnDone(stop_reason="cancelled", session_id=d.session_id)
+    if d.deadline_at is not None and _past_deadline(d) and state.open_run is not None:
+        if state.counters.deadline_pauses >= d.budget.max_deadline_continuations:
+            code = "deadline_continuations_exceeded"
+            return _fail_turn(d, code, code)
+        wake_id = d.deps.ids.new_id("wake")
+        d.log.append(
+            [TurnPaused(wake_id=wake_id, deadline_at=format_timestamp(d.deadline_at))],
+            [TurnParkedEvent(reason="deadline", wake_id=wake_id)],
+            key=f"turn.paused:{wake_id}",
+        )
+        return TurnParked(reason="deadline", wake_id=wake_id, session_id=d.session_id)
+    return None
+
+
+def _past_deadline(d: _Drive) -> bool:
+    """True once the invocation's deadline is reached."""
+    return d.deadline_at is not None and d.deps.clock.now() >= d.deadline_at
+
+
+def _pending_execute_call(log: SessionLog, run_id: str | None) -> _PendingCall | None:
+    """First execute tool call in the open run's last assistant message without a result."""
+    if run_id is None:
+        return None
+    calls = _unanswered_calls(log, run_id)
+    if not calls:
+        return None
+    return _PendingCall(assistant=log.assistant_messages_by_run[run_id][-1], call=calls[0])
+
+
+def _unanswered_calls(log: SessionLog, run_id: str) -> list[ToolCall]:
+    """Tool calls of the run's last assistant message that have no result.
+
+    Uses the log's per-run indexes; a call is resolved when as many execute.result
+    records exist for its id as there were earlier calls with that same id, so
+    duplicate model-supplied ids each get their own execution.
+    """
+    assistants = log.assistant_messages_by_run.get(run_id)
+    if assistants is None:
+        return []
+    unanswered: list[ToolCall] = []
+    occurrences: dict[str, int] = {}
+    for call in assistants[-1].tool_calls:
+        occurrence = occurrences.get(call.id, 0)
+        occurrences[call.id] = occurrence + 1
+        if log.execute_result_counts.get(call.id, 0) <= occurrence:
+            unanswered.append(call)
+    return unanswered
+
+
+def _answered(log: SessionLog, run_id: str | None) -> bool:
+    """True when the run's latest LLM request already got a final (tool-free) answer."""
+    if run_id is None:
+        return False
+    assistants = log.assistant_messages_by_run.get(run_id)
+    requests = log.llm_requests_by_run.get(run_id)
+    if assistants is None or requests is None or assistants[-1].tool_calls:
+        return False
+    return (assistants[-1].offset or 0) > (requests[-1].offset or 0)
+
+
+def _finish_run(d: _Drive) -> TurnDone:
+    """Append turn.done for a run whose model has finished.
+
+    SPEC §5.3.
+    """
+    _close_run(
+        d,
+        d.log.run_id,
+        TurnDoneRecord(stop_reason="assistant"),
+        "turn.done",
+    )
+    return TurnDone(stop_reason="assistant", session_id=d.session_id)
+
+
+def _next_turn(log: SessionLog, run_id: str, attempts: dict[str, int]) -> int:
+    """0-based LLM turn index for the next request in a run.
+
+    `attempts` (turn -> attempts) covers turns whose requests a compaction anchor
+    hides, so their step keys are never reused.
+    """
+    requests = [
+        record for record in log.llm_requests_by_run.get(run_id, []) if record.turn is not None
+    ]
+    if not requests:
+        return max((int(turn) + 1 for turn in attempts), default=0)
+    last = requests[-1]
+    assistants = log.assistant_messages_by_run.get(run_id, [])
+    responded = bool(assistants) and (assistants[-1].offset or 0) > (last.offset or 0)
+    return (last.turn or 0) + 1 if responded else (last.turn or 0)
+
+
+def _turn_of(log: SessionLog, run_id: str, assistant: AssistantMessage) -> int:
+    """Turn index of the LLM request that produced an assistant message."""
+    requests = log.llm_requests_by_run.get(run_id, [])
+    for record in requests:
+        if record.generation_id == assistant.generation_id:
+            return record.turn or 0
+    turns = [record.turn or 0 for record in requests]
+    return turns[-1] if turns else 0
+
+
+def _execute_tool_def() -> ToolDef:
+    """The single static `execute` tool definition declared on every request."""
+    return ToolDef(
+        function=FunctionDef(
+            name="execute",
+            description=(
+                "Run Python code in the iris sandbox. Call host functions tools.call, "
+                "tools.search, tools.describe, skills.load and artifacts.read."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        )
+    )
+
+
+def _llm_turn(d: _Drive, state: _State) -> Outcome | None:
+    """One LLM call: runtime update, budget check, request, response handling.
+
+    Budget counters come from `state.counters`, which is seeded from the latest
+    compaction anchor, so `max_llm_turns`, `max_cost_usd` and `restart_limit`
+    attempts are enforced over the whole run and not reset by compaction.
+
+    SPEC §5.3 Step B.
+    """
+    run_id = state.open_run
+    if run_id is None:
+        return TurnFailed(error="no open run", code="internal", session_id=d.session_id)
+    counters = state.counters
+    # A call's cost is known only afterwards, so a run can exceed the cap by one call.
+    if counters.llm_turns >= d.budget.max_llm_turns or counters.cost_usd >= d.budget.max_cost_usd:
+        _close_run(
+            d,
+            run_id,
+            TurnDoneRecord(stop_reason="budget_exhausted"),
+            "turn.budget",
+        )
+        return TurnDone(stop_reason="budget_exhausted", session_id=d.session_id)
+    announced = _runtime_update(d, state)
+    messages = _project(d)
+    if _maybe_compact(d, announced, messages):
+        messages = _project(d)
+    turn = _next_turn(d.log, run_id, counters.attempts)
+    attempt = counters.attempts.get(str(turn), 0) + 1
+    if attempt > d.budget.restart_limit:
+        return _fail_turn(d, "restart_limit_exceeded", "restart_limit_exceeded")
+    generation_id = d.deps.ids.new_id("generation")
+    request = _build_request(d, messages)
+    d.log.append(
+        [_request_record(d, request, generation_id, turn, attempt)],
+        key=f"llm.request:{run_id}:{turn}:{attempt}",
+    )
+    try:
+        result = d.deps.model.complete(request)
+    except ModelCallError as exc:
+        return _on_model_error(d, exc, generation_id, attempt)
+    return _commit_model_result(d, result, generation_id)
+
+
+def _system_prompt(d: _Drive) -> str:
+    """The prompt frozen for the session, not the one deployed now."""
+    if d.system_prompt is None:
+        if d.anchor is not None and d.anchor.system_prompt is not None:
+            d.system_prompt = d.anchor.system_prompt
+        else:
+            d.system_prompt = next(
+                (r.system_prompt for r in d.log.records if isinstance(r, SessionCreated)),
+                d.deps.system_prompt,
+            )
+    return d.system_prompt
+
+
+def _next_call_seq(d: _Drive) -> int:
+    """Number of the next tool-call id: every journaled tool call consumed one.
+
+    A version 2 anchor states the count at the anchor, so only the tail is added.
+    """
+    if d.call_seq is None:
+        anchor = d.anchor
+        if anchor is None or anchor.next_call_seq is None:
+            base, records = 0, d.log.records
+        else:
+            base = anchor.next_call_seq
+            records = [r for r in d.log.records if (r.offset or 0) > (anchor.offset or 0)]
+        d.call_seq = base + sum(
+            len(r.tool_calls) for r in records if isinstance(r, AssistantMessage)
+        )
+    return d.call_seq
+
+
+def _project(d: _Drive) -> list[ChatMessage]:
+    """Project the post-anchor tail (plus anchor summaries) into wire messages.
+
+    Once a compaction anchor has been appended in this drive, everything before it
+    is represented by the anchor's summary, so the projection starts at the anchor
+    instead of re-walking the compacted-away history on every later turn.
+
+    SPEC §5.9.
+    """
+    records = d.log.records
+    if d.anchor_index is not None:
+        records = records[d.anchor_index :]
+    return project_to_messages(
+        records,
+        system_prompt=_system_prompt(d),
+        summary_messages=d.anchor.summary_messages if d.anchor is not None else None,
+    )
+
+
+def _build_request(d: _Drive, messages: list[ChatMessage]) -> ChatRequest:
+    """Build the frozen-prefix ChatRequest from an already projected message list."""
+    return ChatRequest(
+        model=d.deps.model_config.model,
+        messages=messages,
+        tools=[_execute_tool_def()],
+        tool_choice="auto",
+        temperature=d.deps.model_config.temperature,
+        max_tokens=d.deps.model_config.max_tokens,
+    )
+
+
+def _request_record(
+    d: _Drive, request: ChatRequest, generation_id: str, turn: int, attempt: int
+) -> LlmRequest:
+    """Build the llm.request record: wire settings, message count and message hash.
+
+    The messages themselves are the journal's projection, so they are not stored
+    again unless the full-request audit is on.
+    """
+    wire = request.model_dump(mode="json", exclude_none=True)
+    messages = wire.pop("messages")
+    audit = None
+    if d.deps.audit_requests:
+        data = canonical_json({**wire, "messages": messages}).encode("utf-8")
+        audit = d.deps.artifacts.put(data, "application/json")
+    return LlmRequest(
+        generation_id=generation_id,
+        request=wire,
+        turn=turn,
+        attempt=attempt,
+        message_count=len(messages),
+        messages_sha256=sha256_hex(messages),
+        audit=audit,
+    )
+
+
+def _runtime_update(d: _Drive, state: _State) -> Manifest:
+    """Append a runtime.update delta when the registry manifest changed.
+
+    SPEC §5.3 Step A.
+    """
+    current = d.deps.registry.manifest()
+    diff = diff_manifest(state.announced, current)
+    if diff.is_empty():
+        return state.announced
+    d.log.append(
+        [
+            RuntimeUpdate(
+                diff=diff,
+                announced_manifest=current,
+                rendered_text=render_runtime_update(diff, current),
+            )
+        ],
+        key=f"runtime.update:{d.log.tail_offset}",
+    )
+    return current
+
+
+def _maybe_compact(d: _Drive, announced: Manifest, messages: list[ChatMessage]) -> bool:
+    """Append a compaction record when the policy asks.
+
+    Returns:
+        True when a compaction record was appended.
+
+    SPEC §5.8.
+    """
+    policy = d.deps.compaction_policy
+    summarizer = d.deps.summarizer
+    if policy is None or summarizer is None:
+        return False
+    if not policy.should_compact(d.log.records, messages):
+        return False
+    summary = summarizer.summarize(messages)
+    if len(summary) == 0:
+        return False
+    counters = d.tracker.state().counters if d.tracker is not None else RunCounters()
+    record = CompactionRecord(
+        anchor_version=COMPACTION_ANCHOR_VERSION,
+        compacted_up_to_offset=d.log.tail_offset - 1,
+        summary_messages=summary,
+        manifest_snapshot=announced,
+        run_counters=counters,
+        recent_message_ids=_recent_message_ids(d),
+        open_run_message_id=_open_run_message_id(d),
+        open_run_principal=_run_principal(d, d.log.run_id) if d.log.run_id is not None else None,
+        open_run_session_id=_run_origin(d, d.log.run_id) if d.log.run_id is not None else None,
+        open_run_approval_call_id=(
+            _latest_approval_call(d, d.log.run_id) if d.log.run_id is not None else None
+        ),
+        open_run_wake_id=(_latest_wake_id(d, d.log.run_id) if d.log.run_id is not None else None),
+        system_prompt=_system_prompt(d),
+        next_call_seq=_next_call_seq(d),
+    )
+    d.log.append([record], key=f"compaction:{d.log.tail_offset}")
+    appended = d.log.records[-1]
+    d.anchor = appended if isinstance(appended, CompactionRecord) else record
+    d.anchor_index = len(d.log.records) - 1
+    return True
+
+
+def _open_run_message_id(d: _Drive) -> str | None:
+    """message_id of the user.message that started the open run, if it had one."""
+    run_id = d.log.run_id
+    for record in reversed(d.log.user_messages):
+        if record.run_id == run_id:
+            return record.message_id
+    if d.anchor is not None and d.anchor.run_id == run_id:
+        return d.anchor.open_run_message_id
+    return None
+
+
+def _recent_message_ids(d: _Drive) -> list[str]:
+    """Accepted message ids to carry past a compaction anchor (bounded horizon).
+
+    The anchor's set is merged with the session tail so a redelivered message id
+    stays a NoOp after its user.message record is no longer rehydrated.
+    """
+    horizon = d.deps.message_id_horizon
+    if horizon <= 0:
+        return []
+    merged: list[str] = list(d.anchor.recent_message_ids) if d.anchor is not None else []
+    seen = set(merged)
+    for record in d.log.user_messages:
+        message_id = record.message_id
+        if message_id is not None and message_id not in seen:
+            seen.add(message_id)
+            merged.append(message_id)
+    return merged[-horizon:]
+
+
+def _on_model_error(
+    d: _Drive, exc: ModelCallError, generation_id: str, attempt: int
+) -> Outcome | None:
+    """Emit generation.aborted, then retry or fail the turn."""
+    error = sanitize_text(str(exc))
+    d.log.append(
+        [],
+        [GenerationAborted(generation_id=generation_id, reason=error)],
+        key=f"llm.abort:{generation_id}",
+    )
+    if exc.retryable and attempt < d.budget.restart_limit:
+        return None
+    return _fail_turn(d, error, "llm_error", sanitize_mark(str(exc)))
+
+
+def _fail_turn(d: _Drive, error: str, code: str, mark: SanitizeMark | None = None) -> Outcome:
+    """Append turn.failed and return the matching outcome."""
+    _close_run(
+        d,
+        d.log.run_id,
+        TurnFailedRecord(
+            error=error,
+            code=code,
+            sanitized=mark is not None and mark.sanitized,
+            raw_sha256=None if mark is None else mark.raw_sha256,
+        ),
+        f"turn.failed:{d.log.tail_offset}",
+    )
+    return TurnFailed(error=error, code=code, session_id=d.session_id)
+
+
+def _normalize_cost(d: _Drive, cost: float | None, usage: Usage | None) -> float:
+    """Clamp or reject a model-reported cost so it cannot bypass max_cost_usd.
+
+    None (no cost reported) counts as 0. Negative costs are clamped to 0 so they
+    cannot offset real spend. NaN/infinity are unpriceable: they are recorded as the
+    full budget so the run stops at the next budget check instead of running free.
+    """
+    if cost is None:
+        cost = usage.cost if usage is not None and usage.cost is not None else 0.0
+    if not math.isfinite(cost):
+        return d.budget.max_cost_usd
+    return max(cost, 0.0)
+
+
+def _number_tool_calls(d: _Drive, tool_calls: list[ToolCall]) -> list[ToolCall]:
+    """Replace model-supplied tool-call ids with session counter ids.
+
+    Model ids are untrusted and may be empty or repeat an earlier call's. The
+    journaled id comes from the session's monotonic counter alone, so it is unique
+    without looking at history; the model's own id stays in `llm.response`.
+    """
+    numbered: list[ToolCall] = []
+    for call in tool_calls:
+        sequence = _next_call_seq(d)
+        d.call_seq = sequence + 1
+        numbered.append(
+            call.model_copy(
+                update={
+                    "id": f"tc{sequence:07d}",
+                    "function": call.function.model_copy(
+                        update={
+                            "name": sanitize_text(call.function.name),
+                            "arguments": sanitize_text(call.function.arguments),
+                        }
+                    ),
+                }
+            )
+        )
+    return numbered
+
+
+def _model_events(result_events: list[ModelEvent], generation_id: str) -> list[ClientStreamEvent]:
+    """Stamp model events with the generation id for the client stream."""
+    events: list[ClientStreamEvent] = []
+    for event in result_events:
+        if isinstance(event, ModelTextDelta):
+            events.append(TextDelta(generation_id=generation_id, delta=sanitize_text(event.text)))
+        else:
+            events.append(
+                GenerationAborted(
+                    generation_id=generation_id,
+                    reason=sanitize_text(event.reason) if event.reason is not None else None,
+                )
+            )
+    return events
+
+
+def _commit_model_result(d: _Drive, result: ModelResult, generation_id: str) -> Outcome | None:
+    """Journal llm.response + assistant.message with stream events, or finish the run.
+
+    SPEC §5.3 Step B.
+    """
+    response = result.response
+    choice = response.choices[0] if response.choices else None
+    message = choice.message if choice is not None else ChatMessage(role="assistant")
+    text = sanitize_text(message.content or "")
+    tool_calls = _number_tool_calls(d, list(message.tool_calls or []))
+    usage = response.usage
+    cost = _normalize_cost(d, result.cost_usd, usage)
+    mark = sanitize_mark(result.raw_response)
+    llm_response = LlmResponse(
+        sanitized=mark.sanitized,
+        raw_sha256=mark.raw_sha256,
+        generation_id=generation_id,
+        response=cast("dict[str, Any]", sanitize_json(result.raw_response)),
+        usage=usage,
+        cost_usd=cost,
+        model=sanitize_text(response.model) if response.model is not None else None,
+        finish_reason=choice.finish_reason if choice is not None else None,
+    )
+    assistant = AssistantMessage(generation_id=generation_id, text=text, tool_calls=tool_calls)
+    events = _model_events(result.events, generation_id)
+    d.log.append([llm_response, assistant], events, key=f"llm.response:{generation_id}")
+    return None if tool_calls else _finish_run(d)
+
+
+# --------------------------------------------------------------------------- execute
+
+
+def _execute_pass(d: _Drive, state: _State, pending: _PendingCall) -> Outcome | None:
+    """Run one execute pass for a pending tool call and journal its outcome.
+
+    SPEC §5.3 Step C.
+    """
+    call = pending.call
+    if call.function.name != "execute":
+        content = {"status": "error", "code": "unknown_tool", "tool": call.function.name}
+        _append_execute_result(d.log, call.id, content, "error")
+        return None
+    code = _parse_code(call)
+    if code is None:
+        invalid = {"status": "error", "code": "invalid_arguments"}
+        _append_execute_result(d.log, call.id, invalid, "error")
+        return None
+    run_id = pending.assistant.run_id or ""
+    turn = _turn_of(d.log, run_id, pending.assistant)
+    first_n = _start_n(d.log, pending.assistant, turn, call.id)
+    state_blob, start_n, prior_stdout = _resume_context(d, call.id, first_n)
+    # A snapshot skips the steps before it, which were already made and counted.
+    replay_from = 0 if state_blob is None else start_n
+    bridge = JournalBridge(
+        d.log,
+        BridgeContext(
+            session_id=d.session_id,
+            run_id=run_id,
+            turn=turn,
+            pass_id=call.id,
+            start_n=start_n,
+            principal=d.principal(run_id),
+            now_ts=d.log.now_ts,
+            budget=d.budget,
+            delay_parks=state.counters.delay_parks,
+            lease_epoch=str(d.log.lease_token),
+            calls_before=start_n - first_n,
+            past_deadline=lambda: _past_deadline(d),
+        ),
+        d.deps.registry,
+        d.deps.artifacts,
+        crash=d.deps.crash_hook,
+    )
+    try:
+        with d.deps.sandbox.open(
+            SandboxContext(
+                session_id=d.session_id,
+                host_functions=DEFAULT_HOST_FUNCTIONS,
+                limits=ExecLimits(),
+            )
+        ) as sandbox_session:
+            result = sandbox_session.execute(code, bridge, state_blob)
+    except AbortPassError as exc:
+        return _handle_abort(d, exc, call, bridge.next_index)
+    except ParkExecutionError as exc:
+        result = Parked(pending_call=exc.pending_call, state_blob=None)
+    if isinstance(result, Completed):
+        return _on_completed(d, result, call, bridge, prior_stdout, replay_from)
+    stdout = prior_stdout + result.stdout
+    if isinstance(result, Failed):
+        content = {"status": "error", "error": result.error, "stdout": stdout}
+        _append_capped(d, call.id, canonical_json(content), "error", bridge.next_index, result)
+        return None
+    return _park_approval(d, result.model_copy(update={"stdout": stdout}), call)
+
+
+def _parse_code(call: ToolCall) -> str | None:
+    """Extract `code` from an execute tool call's JSON arguments."""
+    try:
+        payload = json.loads(call.function.arguments)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("code")
+    # JSON escapes can smuggle NUL or a lone surrogate past the sanitized arguments.
+    return sanitize_text(code) if isinstance(code, str) else None
+
+
+def _principal(records: list[UserMessageRecord], run_id: str) -> Principal:
+    """Principal of a run from its user.message record, else unknown."""
+    for record in reversed(records):
+        if record.run_id == run_id:
+            return record.principal
+    return Principal(tenant_id="unknown", actor_id="unknown")
+
+
+def _run_principal(d: _Drive, run_id: str) -> Principal | None:
+    """Principal bound to a run: its user.message, else the anchor that hides it."""
+    for record in reversed(d.log.user_messages):
+        if record.run_id == run_id:
+            return record.principal
+    if d.anchor is not None and d.anchor.run_id == run_id:
+        return d.anchor.open_run_principal
+    return None
+
+
+def _start_n(log: SessionLog, assistant: AssistantMessage, turn: int, pass_id: str) -> int:
+    """First step index of this execute pass (numbers of earlier passes are skipped).
+
+    Every record that consumed a number advances it: each step record of an earlier
+    pass (intent, pending, unconfirmed, parked or completed) and the next index each
+    earlier pass reports on its `execute.result`, which also covers calls that were
+    never journaled. A missing report on an older record is ignored.
+    """
+    owners = log.step_owners_by_prefix.get(f"{assistant.run_id or ''}.t{turn}", {})
+    index = max(
+        (_step_index(key) + 1 for key, owner in owners.items() if owner != pass_id), default=0
+    )
+    for record in reversed(log.records):
+        if (record.offset or 0) <= (assistant.offset or 0):
+            break
+        if isinstance(record, ExecuteResultRecord) and record.next_step_index is not None:
+            index = max(index, record.next_step_index)
+    return index
+
+
+def _resume_context(d: _Drive, pass_id: str, start_n: int) -> tuple[bytes | None, int, str]:
+    """Snapshot bytes, bridge start index and already-printed stdout when resuming.
+
+    Every pass after an approval decision, including one that recovers a crash,
+    continues from the call's most recent decided park.
+    """
+    if not d.deps.sandbox.supports_snapshot:
+        return None, start_n, ""
+    decided = [
+        parked
+        for parked in d.log.tool_parked.values()
+        if parked.pass_id == pass_id and parked.call_id in d.log.approval_decisions
+    ]
+    if not decided or not decided[-1].state_blob:
+        return None, start_n, ""
+    parked = decided[-1]
+    return base64.b64decode(parked.state_blob), _step_index(parked.step_key), parked.stdout
+
+
+def _append_execute_result(  # noqa: PLR0913  # one parameter per record field
+    log: SessionLog,
+    tool_call_id: str,
+    content: object,
+    status: ExecuteStatus,
+    artifact: ArtifactRef | None = None,
+    *,
+    next_step_index: int | None = None,
+    source: Sanitizing | None = None,
+    before: Sequence[JournalRecord] = (),
+    events: list[ClientStreamEvent] | None = None,
+) -> None:
+    """Append an execute.result record with canonical JSON content."""
+    safe_id = sanitize_text(tool_call_id)
+    safe_content = sanitize_json(content)
+    text = safe_content if isinstance(safe_content, str) else canonical_json(safe_content)
+    record = ExecuteResultRecord(
+        tool_call_id=safe_id,
+        content=text,
+        status=status,
+        artifact=artifact,
+        next_step_index=next_step_index,
+        sanitized=source is not None and source.sanitized,
+        raw_sha256=None if source is None else source.raw_sha256,
+    )
+    log.append([*before, record], events, key=f"execute.result:{tool_call_id}:{log.tail_offset}")
+
+
+def _append_diverged(d: _Drive, call_id: str, diverged: ReplayDiverged, next_n: int) -> None:
+    """Answer a diverged pass, telling the model which of its effects may have landed."""
+    records, events = _unconfirm_in_flight(d, d.log.run_id, call_id, "replay_diverged")
+    marked = {record.step_key: record.unconfirmed for record in records}
+    for step_key, journaled in _open_steps(d.log, call_id):
+        stored = [r.unconfirmed for r in journaled if isinstance(r, StepUnconfirmed)]
+        marked.update((step_key, unconfirmed) for unconfirmed in stored)
+    listed = [marked[key] for key in sorted(marked, key=_step_index)]
+    _append_execute_result(
+        d.log,
+        call_id,
+        diverged.model_copy(update={"unconfirmed": listed}),
+        "replay_diverged",
+        next_step_index=next_n,
+        before=records,
+        events=events,
+    )
+
+
+def _on_completed(  # noqa: PLR0913, PLR0917  # one pass result and its replay position
+    d: _Drive,
+    result: Completed,
+    call: ToolCall,
+    bridge: JournalBridge,
+    prior_stdout: str,
+    replay_from: int,
+) -> Outcome | None:
+    """Verify replay completeness, then journal the capped output envelope.
+
+    SPEC §5.3 Step C.
+    """
+    next_n = bridge.next_index
+    missing = _missing_steps(d.log, bridge, call.id, replay_from)
+    if missing is not None:
+        diverged = ReplayDiverged(step_key=missing, detail="script skipped a journaled step")
+        _append_diverged(d, call.id, diverged, next_n)
+        return None
+    stdout = prior_stdout + result.stdout
+    try:
+        envelope = canonical_json(json_value({"output": result.output, "stdout": stdout}))
+    except ValueError as exc:
+        content = {
+            "status": "error",
+            "code": "invalid_output",
+            "detail": str(exc),
+            "stdout": stdout,
+        }
+        _append_capped(d, call.id, canonical_json(sanitize_json(content)), "error", next_n, result)
+        return None
+    _append_capped(d, call.id, envelope, "ok", next_n, result)
+    return None
+
+
+def _append_capped(  # noqa: PLR0913, PLR0917  # one parameter per record field
+    d: _Drive,
+    tool_call_id: str,
+    envelope: str,
+    status: ExecuteStatus,
+    next_n: int,
+    source: Sanitizing,
+) -> None:
+    """Journal a pass's output envelope, spilling to an artifact past the byte cap.
+
+    SPEC §5.10.
+    """
+    data = envelope.encode("utf-8")
+    if len(data) <= d.budget.max_output_bytes:
+        _append_execute_result(
+            d.log, tool_call_id, envelope, status, next_step_index=next_n, source=source
+        )
+        return
+    ref = d.deps.artifacts.put(data, "application/json")
+    content = {
+        "truncated": True,
+        "artifact": ref.model_dump(mode="json"),
+        "original_bytes": len(data),
+        "preview": envelope[:PREVIEW_CHARS],
+    }
+    _append_execute_result(
+        d.log,
+        tool_call_id,
+        content,
+        status,
+        artifact=ref,
+        next_step_index=next_n,
+        source=source,
+    )
+
+
+def _missing_steps(
+    log: SessionLog, bridge: JournalBridge, pass_id: str, replay_from: int
+) -> str | None:
+    """First journaled step of this pass, from `replay_from` on, never visited."""
+    journaled = {
+        key for key in log.step_keys_by_pass.get(pass_id, set()) if _step_index(key) >= replay_from
+    }
+    missing = sorted(journaled - bridge.visited)
+    return missing[0] if missing else None
+
+
+def _rearm_park(d: _Drive, parked: ToolParked) -> TurnParked:
+    """Re-fence an undecided approval park instead of parking its step a second time.
+
+    SPEC §5.7.
+    """
+    wake_id, wake_at, call_id = parked.wake_id, parked.expires_at, parked.call_id
+    d.log.append(
+        [TurnParkedRecord(reason="approval", wake_id=wake_id, wake_at=wake_at, call_id=call_id)],
+        [TurnParkedEvent(reason="approval", wake_id=wake_id, wake_at=wake_at, call_id=call_id)],
+        key=f"approval.rearm:{call_id}:{d.log.tail_offset}",
+    )
+    return TurnParked(
+        reason="approval",
+        wake_id=wake_id,
+        wake_at=wake_at,
+        call_id=call_id,
+        session_id=d.session_id,
+    )
+
+
+def _park_approval(d: _Drive, result: Parked, call: ToolCall) -> Outcome | None:
+    """Persist an approval park: tool.parked + turn.parked + client stream events.
+
+    Defensive invariant: a step_key never gets a second tool.parked while an
+    earlier one is undecided.
+
+    SPEC §5.7.
+    """
+    pending = result.pending_call
+    for parked in d.log.tool_parked.values():
+        if parked.step_key == pending.step_key and parked.call_id not in d.log.approval_decisions:
+            return _rearm_park(d, parked)
+    tool_name = str(pending.args.get("name", ""))
+    tool_args = pending.args.get("args") or {}
+    spec = d.deps.registry.get_tool(tool_name)
+    if spec is None:
+        diverged = ReplayDiverged(step_key=pending.step_key, tool=tool_name, detail="unknown tool")
+        _append_diverged(d, call.id, diverged, _step_index(pending.step_key) + 1)
+        return None
+    now = d.deps.clock.now()
+    args_mark = sanitize_mark(tool_args)
+    mark = SanitizeMark(result.sanitized, result.raw_sha256) if result.sanitized else args_mark
+    call_id = d.deps.ids.new_id("call")
+    wake_id = d.deps.ids.new_id("wake")
+    expires_at = format_timestamp(now + timedelta(seconds=d.deps.approval_ttl_s))
+    state_b64 = ""
+    if result.state_blob is not None and len(result.state_blob) > 0:
+        state_b64 = base64.b64encode(result.state_blob).decode("ascii")
+    parked = ToolParked(
+        call_id=call_id,
+        step_key=pending.step_key,
+        tool=tool_name,
+        args=cast("dict[str, Any]", sanitize_json(tool_args)),
+        state_blob=state_b64,
+        expires_at=expires_at,
+        required_scope=spec.policy.required_scope,
+        wake_id=wake_id,
+        pass_id=call.id,
+        stdout=result.stdout,
+        sanitized=mark.sanitized,
+        raw_sha256=mark.raw_sha256,
+    )
+    turn_park = TurnParkedRecord(
+        reason="approval", wake_id=wake_id, wake_at=expires_at, call_id=call_id
+    )
+    events: list[ClientStreamEvent] = [
+        ToolParkedEvent(
+            call_id=call_id,
+            step_key=pending.step_key,
+            tool=tool_name,
+            wake_id=wake_id,
+            expires_at=expires_at,
+        ),
+        ApprovalRequestedEvent(
+            call_id=call_id,
+            step_key=pending.step_key,
+            tool=tool_name,
+            args=tool_args,
+            required_scope=spec.policy.required_scope,
+            expires_at=expires_at,
+            wake_id=wake_id,
+        ),
+        TurnParkedEvent(reason="approval", wake_id=wake_id, wake_at=expires_at, call_id=call_id),
+    ]
+    d.log.append([parked, turn_park], events, key=f"approval.park:{call_id}")
+    return TurnParked(
+        reason="approval",
+        wake_id=wake_id,
+        wake_at=expires_at,
+        call_id=call_id,
+        session_id=d.session_id,
+    )
+
+
+def _handle_abort(d: _Drive, exc: AbortPassError, call: ToolCall, next_n: int) -> Outcome | None:
+    """Translate an AbortPassError into a park, execute.result or error result.
+
+    SPEC §5.6.
+    """
+    if exc.reason == ABORT_DELAY_PARK:
+        return _park_delay(d, exc)
+    if exc.reason == ABORT_DEADLINE and d.tracker is not None:
+        # The retry was not dispatched; the call stays unanswered and the run pauses.
+        return _pre_checks(d, d.tracker.update(d.log.records))
+    if exc.reason == ABORT_UNCONFIRMED:
+        payload = exc.payload if exc.payload is not None else {"status": "unconfirmed"}
+        _append_execute_result(d.log, call.id, payload, "unconfirmed", next_step_index=next_n)
+        return None
+    if exc.reason == ABORT_REPLAY_DIVERGED:
+        payload = (
+            exc.payload if isinstance(exc.payload, ReplayDiverged) else ReplayDiverged(step_key="?")
+        )
+        _append_diverged(d, call.id, payload, next_n)
+        return None
+    if exc.reason == ABORT_LEASE_LOST:
+        return SessionBusy(session_id=d.session_id, reason="lease_lost")
+    code = exc.reason or "abort"
+    content = {"status": "error", "code": code}
+    _append_execute_result(d.log, call.id, content, "error", next_step_index=next_n)
+    return None
+
+
+def _park_delay(d: _Drive, exc: AbortPassError) -> Outcome:
+    """Commit a delay park for a Pending tool result.
+
+    SPEC §5.7.
+    """
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    wake_id = d.deps.ids.new_id("wake")
+    raw_wake_at = payload.get("wake_at")
+    wake_at = raw_wake_at if isinstance(raw_wake_at, str) else None
+    d.log.append(
+        [TurnParkedRecord(reason="delay", wake_id=wake_id, wake_at=wake_at)],
+        [TurnParkedEvent(reason="delay", wake_id=wake_id, wake_at=wake_at)],
+        key=f"turn.parked:{wake_id}",
+    )
+    return TurnParked(reason="delay", wake_id=wake_id, wake_at=wake_at, session_id=d.session_id)
+
+
+__all__ = [
+    "CompactionPolicy",
+    "DriveDeps",
+    "ModelConfig",
+    "TokenThresholdPolicy",
+    "drive",
+]

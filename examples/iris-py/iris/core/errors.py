@@ -1,0 +1,130 @@
+"""Errors and control-flow signals shared by iris.core protocols."""
+
+from typing import Any
+
+from iris.core.types import ModelEvent, PendingHostCall
+
+
+class IrisError(Exception):
+    """Base class for all iris errors."""
+
+
+class ConflictError(IrisError):
+    """Journal append failed CAS: `expected_offset` did not match the current tail.
+
+    Also raised when fork() targets an existing session or an offset beyond the tail.
+
+    SPEC §3.1, §5.11.
+    """
+
+    def __init__(self, session_id: str, expected_offset: int, actual_offset: int) -> None:
+        """Store the session id and the expected/actual offsets."""
+        self.session_id = session_id
+        self.expected_offset = expected_offset
+        self.actual_offset = actual_offset
+        super().__init__(
+            f"session {session_id}: expected offset {expected_offset}, actual {actual_offset}"
+        )
+
+
+class LeaseError(IrisError):
+    """Session lease missing, expired, not owned by the caller, or already held.
+
+    SPEC §5.11.
+    """
+
+
+class IdempotentReplayError(IrisError):
+    """An idempotency_key was reused with a different payload.
+
+    Reusing a key with the identical payload is not an error: append() returns the
+    original AppendResult with replayed=True.
+
+    SPEC §3.1, §5.11.
+    """
+
+    def __init__(self, session_id: str, idempotency_key: str) -> None:
+        """Store the session id and conflicting idempotency key."""
+        self.session_id = session_id
+        self.idempotency_key = idempotency_key
+        super().__init__(f"session {session_id}: idempotency key reused with different payload")
+
+
+IdempotentReplay = IdempotentReplayError
+"""Alias kept for callers that catch IdempotentReplay by name."""
+
+
+class UnsupportedAnchorError(IrisError):
+    """The latest compaction anchor has a missing or unknown `anchor_version`."""
+
+    def __init__(self, session_id: str, version: int | None) -> None:
+        """Store the session id and the version found on the anchor."""
+        self.session_id = session_id
+        self.version = version
+        super().__init__(
+            f"session {session_id}: unsupported compaction anchor version {version!r}; "
+            "the session cannot be rehydrated by this reader"
+        )
+
+
+class ArtifactNotFoundError(IrisError):
+    """ArtifactStore.get() was called with an unknown artifact id."""
+
+
+class ParkExecutionError(Exception):
+    """Control-flow exception raised by HostBridge.call() to pause the sandbox pass.
+
+    Sandbox adapters MUST catch it at the host-call boundary (never let script code
+    catch it), take a snapshot if supported, and return SandboxResult Parked(
+    pending_call=exc.pending_call, state_blob=snapshot_or_none).
+
+    SPEC §2.7.
+    """
+
+    def __init__(self, pending_call: PendingHostCall) -> None:
+        """Store the host call the sandbox paused on."""
+        self.pending_call = pending_call
+        super().__init__(f"park execution at {pending_call.step_key} ({pending_call.fn})")
+
+
+class AbortPassError(Exception):
+    """Control-flow exception raised by HostBridge.call() to stop the sandbox pass now.
+
+    Used on unconfirmed unsafe tool outcomes, replay_diverged and wait-budget aborts.
+    Sandbox adapters MUST NOT deliver it to script code and should let it propagate out
+    of execute() (or, if impossible, return Failed(error="abort:<reason>")).
+
+    SPEC §2.7, §5.6.
+    """
+
+    def __init__(self, reason: str, payload: object = None) -> None:
+        """Store the machine-readable reason and optional JSON payload."""
+        self.reason = reason
+        self.payload = payload
+        super().__init__(f"abort pass: {reason}")
+
+
+class ModelCallError(IrisError):
+    """ModelClient.complete() failed (HTTP error, timeout, aborted stream, bad JSON).
+
+    Carries whatever raw wire data and partial events were observed so the loop can
+    emit generation.aborted and keep its raw-wire audit trail.
+
+    SPEC §3.4.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw_request: dict[str, Any] | None = None,
+        raw_response: dict[str, Any] | None = None,
+        events: list[ModelEvent] | None = None,
+        retryable: bool = True,
+    ) -> None:
+        """Store message, raw wire payloads, partial events and retryability."""
+        self.raw_request = raw_request
+        self.raw_response = raw_response
+        self.events: list[ModelEvent] = list(events or [])
+        self.retryable = retryable
+        super().__init__(message)

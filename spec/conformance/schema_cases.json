@@ -1,0 +1,169 @@
+{
+  "v": 1,
+  "description": "Text and identifier constraints. `valid` is the verdict of a conforming implementation (models or decoders). `schema_valid`, when present, is the verdict of `spec/schema.json` alone, which cannot express the lone-surrogate rule (SPEC 2.8); it defaults to `valid`. Schema patterns are anchored with ^...$ and must match the whole string, so a trailing newline is not swallowed by `$`.",
+  "cases": [
+    {
+      "def": "UserMessage",
+      "field": "text",
+      "value": "plain text",
+      "valid": true
+    },
+    {
+      "def": "UserMessage",
+      "field": "text",
+      "value": "astral \ud83d\ude00",
+      "valid": true
+    },
+    {
+      "def": "ToolSpec",
+      "field": "description",
+      "value": "a\u0000b",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "description",
+      "value": "a\ud800b",
+      "valid": false,
+      "schema_valid": true
+    },
+    {
+      "def": "ToolSpec",
+      "field": "description",
+      "value": "line one\nline two\r\n\t",
+      "valid": true
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "sap.get_order",
+      "valid": true
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "_x-1",
+      "valid": true
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "\u00e91",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": ".hidden",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "has space",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "<x>",
+      "valid": false
+    },
+    {
+      "def": "SkillSpec",
+      "field": "name",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "def": "SkillSpec",
+      "field": "name",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false
+    },
+    {
+      "def": "UserMessage",
+      "field": "text",
+      "value": "a\u0000b",
+      "valid": true
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "\u0417\u0430\u043a\u0430\u0437.\u043f\u043e\u043b\u0443\u0447\u0438\u0442\u044c",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "\u6ce8\u6587_1",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "x\u00b2",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "a\u20ac",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "e\u0301",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "a\u00a0b",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "\ud83d\ude00",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "abc\n",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "-a",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "name",
+      "value": "a/b",
+      "valid": false
+    },
+    {
+      "def": "ToolSpec",
+      "field": "description",
+      "value": "\u007f \u2028 \uffff",
+      "valid": true
+    },
+    {
+      "def": "SkillSpec",
+      "field": "name",
+      "value": "a.b\n",
+      "valid": false
+    }
+  ]
+}

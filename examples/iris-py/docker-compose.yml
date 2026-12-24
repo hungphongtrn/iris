@@ -1,0 +1,44 @@
+# Local development stack for iris.
+# Postgres 16 is the journal/stream/artifact store used by tests and the Lambda container.
+# The Lambda service runs the container image under the Runtime Interface Emulator (RIE).
+
+# Keep the project name stable so the existing iris-postgres container and volume are reused.
+name: iris
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: iris-postgres
+    environment:
+      POSTGRES_USER: iris
+      POSTGRES_PASSWORD: iris
+      POSTGRES_DB: iris
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iris -d iris"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - iris_pgdata:/var/lib/postgresql/data
+
+  lambda:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.lambda
+    container_name: iris-lambda
+    environment:
+      IRIS_PG_DSN: postgresql://iris:iris@postgres:5432/iris
+      IRIS_MODEL_MODE: mock
+      IRIS_AGENT: examples.sap_agent
+      IRIS_ARTIFACT_DIR: /tmp/iris-artifacts
+      IRIS_SCHEDULER_MODE: recording
+    ports:
+      - "127.0.0.1:9000:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  iris_pgdata:

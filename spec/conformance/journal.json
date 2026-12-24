@@ -1,0 +1,469 @@
+{
+  "format": "iris-journal-vectors",
+  "version": 1,
+  "description": "Language-neutral Journal contract vectors. See journal.md for the format.",
+  "initial_clock": "2026-01-01T12:00:00Z",
+  "vectors": [
+    {
+      "id": "read-unknown-session-is-empty",
+      "description": "Reading a session that was never created returns empty results, not an error.",
+      "spec": ["SPEC.md:270 read","SPEC.md:276-278 read_from_latest_compaction","SPEC.md:279 read_stream"],
+      "steps": [
+        {"op":"read","session":"s","expect":{"tail_offset":0,"records":[]}},
+        {"op":"read_from_latest_compaction","session":"s","expect":{"compaction":null,"records":[],"tail_offset":0}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[],"next_offset":0,"up_to_date":true,"closed":false}}
+      ]
+    },
+    {
+      "id": "lease-held-blocks-second-acquire",
+      "description": "While an unexpired lease is held, a second acquire fails with lease_error; the holder's token is unaffected.",
+      "spec": ["SPEC.md:259-260 acquire_lease"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"expect":{"error":"lease_error"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "lease-reacquire-after-release",
+      "description": "After the holder releases, a new acquire succeeds and returns a fresh token.",
+      "spec": ["SPEC.md:259-260 acquire_lease","SPEC.md:268-269 release_lease"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t2","expect":"ok"},
+        {"op":"append","session":"s","token":"t2","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "append-after-release-rejected",
+      "description": "A token that was released can no longer append.",
+      "spec": ["SPEC.md:263 append lease check","SPEC.md:268-269 release_lease"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"after-release","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"lease_error"}},
+        {"op":"read","session":"s","expect":{"tail_offset":0,"records":[]}}
+      ]
+    },
+    {
+      "id": "stale-token-cannot-append",
+      "description": "After release and re-acquire, the old token is rejected and the new token works.",
+      "spec": ["SPEC.md:263 append lease check","SPEC.md:268-269 release_lease","SPEC.md:917-921 lease fencing (§5.11)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t2","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"stale","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"lease_error"}},
+        {"op":"append","session":"s","token":"t2","expected_offset":0,"idempotency_key":"fresh","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "release-with-stale-token-rejected",
+      "description": "Releasing with a token that is no longer current raises lease_error.",
+      "spec": ["SPEC.md:268-269 release_lease"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"release_lease","session":"s","token":"t1","expect":{"error":"lease_error"}}
+      ]
+    },
+    {
+      "id": "release-with-superseded-token-keeps-new-lease",
+      "description": "A stale token cannot release the lease of its successor; the successor stays valid.",
+      "spec": ["SPEC.md:268-269 release_lease"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t2","expect":"ok"},
+        {"op":"release_lease","session":"s","token":"t1","expect":{"error":"lease_error"}},
+        {"op":"append","session":"s","token":"t2","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "ttl-zero-lease-is-already-expired",
+      "description": "ttl_s = 0 is accepted but the lease is already expired: append fails with lease_error without advancing the clock, and a new acquire succeeds.",
+      "spec": ["SPEC.md:960-961 lease TTL (§5.13)","SPEC.md:263 append lease check"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":0,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"expired","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"lease_error"}},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t2","expect":"ok"},
+        {"op":"append","session":"s","token":"t2","expected_offset":0,"idempotency_key":"ok","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "negative-ttl-rejected",
+      "description": "A negative ttl_s is rejected with invalid_argument and does not create the session: the session is still unknown to fork.",
+      "spec": ["SPEC.md:960-961 lease TTL (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":-0.1,"expect":{"error":"invalid_argument"}},
+        {"op":"read","session":"s","expect":{"tail_offset":0,"records":[]}},
+        {"op":"fork","source":"s","at_offset":0,"new_session":"f","expect":{"error":"conflict"}}
+      ]
+    },
+    {
+      "id": "lease-expires-with-clock",
+      "description": "Once the clock passes the expiry, the old token is rejected and another worker can take the lease. Before expiry a second acquire still fails.",
+      "spec": ["SPEC.md:263 append lease check","SPEC.md:259-260 acquire_lease","SPEC.md:917-921 expiry (§5.11)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":5,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"advance_clock","seconds":4},
+        {"op":"acquire_lease","session":"s","ttl_s":5,"expect":{"error":"lease_error"}},
+        {"op":"advance_clock","seconds":2},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"lease_error"}},
+        {"op":"acquire_lease","session":"s","ttl_s":5,"bind":"t2","expect":"ok"},
+        {"op":"append","session":"s","token":"t2","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "lease-check-precedes-cas",
+      "description": "With both a stale lease and a wrong expected_offset, the lease error wins.",
+      "spec": ["SPEC.md:263-265 append check order"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":9,"idempotency_key":"k9","records":[{"v":1,"type":"step.started","step_key":"run.t0.c9","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"lease_error"}}
+      ]
+    },
+    {
+      "id": "cas-conflict-on-wrong-offset",
+      "description": "An append whose expected_offset differs from the tail raises conflict and writes nothing.",
+      "spec": ["SPEC.md:265-266 CAS check"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"one","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"two","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"error":"conflict"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":5,"idempotency_key":"three","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"conflict"}},
+        {"op":"read","session":"s","expect":{"tail_offset":1,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"}]}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}],"next_offset":1,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "multi-record-batch-gets-consecutive-offsets",
+      "description": "A batch of records gets consecutive offsets starting at expected_offset; stream events get consecutive stream offsets.",
+      "spec": ["SPEC.md:266-267 offset assignment"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"b0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"},{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"},{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"ok":{"next_offset":3,"offsets":[0,1,2],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":3,"idempotency_key":"b1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c3","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":{"ok":{"next_offset":4,"offsets":[3],"replayed":false}}},
+        {"op":"read","session":"s","expect":{"tail_offset":4,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"},{"offset":2,"type":"step.started","step_key":"run.t0.c2"},{"offset":3,"type":"step.started","step_key":"run.t0.c3"}]}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"},{"offset":1,"type":"text.delta","delta":"chunk-1"},{"offset":2,"type":"text.delta","delta":"chunk-2"}],"next_offset":3,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "idempotent-replay-returns-stored-result",
+      "description": "Same key and same payload returns the stored result with replayed=true and appends nothing.",
+      "spec": ["SPEC.md:263-265 idempotency","SPEC.md:949-950 replay (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"same-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"same-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":true}}},
+        {"op":"read","session":"s","expect":{"tail_offset":1,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"}]}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}],"next_offset":1}}
+      ]
+    },
+    {
+      "id": "idempotent-replay-ignores-expected-offset",
+      "description": "The dedupe payload is records plus stream events only: a replay with a different expected_offset still returns the stored result.",
+      "spec": ["SPEC.md:946-949 idempotency payload (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"same-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":7,"idempotency_key":"same-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":true}}},
+        {"op":"read","session":"s","expect":{"tail_offset":1,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"}]}}
+      ]
+    },
+    {
+      "id": "idempotent-replay-returns-original-batch-result",
+      "description": "A replay of a multi-record batch returns the original offsets and next_offset, even after later appends moved the tail.",
+      "spec": ["SPEC.md:949-950 replay (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"batch","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"},{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[0,1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"later","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"batch","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"},{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[0,1],"replayed":true}}},
+        {"op":"read","session":"s","expect":{"tail_offset":3}}
+      ]
+    },
+    {
+      "id": "idempotency-key-with-different-payload-rejected",
+      "description": "Reusing a key with different records raises idempotent_replay_mismatch and writes nothing. Idempotency is checked before CAS, so this holds even with a wrong expected_offset.",
+      "spec": ["SPEC.md:264-265 idempotency","SPEC.md:949-950 (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"idempotent_replay_mismatch"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":9,"idempotency_key":"key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"error":"idempotent_replay_mismatch"}},
+        {"op":"read","session":"s","expect":{"tail_offset":1,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"}]}}
+      ]
+    },
+    {
+      "id": "idempotency-key-with-different-stream-events-rejected",
+      "description": "Stream events are part of the dedupe payload: same records with different events under one key is a mismatch; adding events to a records-only commit is also a mismatch.",
+      "spec": ["SPEC.md:946-950 idempotency payload (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"error":"idempotent_replay_mismatch"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"plain","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"plain","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"error":"idempotent_replay_mismatch"}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}],"next_offset":1}}
+      ]
+    },
+    {
+      "id": "replay-requires-current-lease",
+      "description": "A released token cannot replay a stored idempotency result.",
+      "spec": ["SPEC.md:263 lease check precedes idempotency","SPEC.md:917-921 (§5.11)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":true}}},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"error":"lease_error"}},
+        {"op":"read","session":"s","expect":{"tail_offset":1}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}]}}
+      ]
+    },
+    {
+      "id": "stale-worker-cannot-replay-new-holder-can",
+      "description": "After another worker takes the lease, the stale token fails with lease_error for both identical and different payloads; the new holder can replay the stored result.",
+      "spec": ["SPEC.md:263-265 append check order","SPEC.md:917-921 (§5.11)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"release_lease","session":"s","token":"t1","expect":"ok"},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t2","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"error":"lease_error"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"error":"lease_error"}},
+        {"op":"append","session":"s","token":"t2","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":true}}},
+        {"op":"read","session":"s","expect":{"tail_offset":1}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}]}}
+      ]
+    },
+    {
+      "id": "expired-lease-cannot-replay",
+      "description": "A lease that expired after the commit cannot replay its key.",
+      "spec": ["SPEC.md:263 lease check precedes idempotency","SPEC.md:917-921 (§5.11)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":5,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"advance_clock","seconds":6},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"replay-key","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"error":"lease_error"}},
+        {"op":"read","session":"s","expect":{"tail_offset":1}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}]}}
+      ]
+    },
+    {
+      "id": "empty-append-requires-stream-events",
+      "description": "An append with neither records nor stream events is invalid_argument; events-only is accepted and leaves the tail at 0.",
+      "spec": ["SPEC.md:267 records may be empty only with stream_events"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"empty","records":[],"expect":{"error":"invalid_argument"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"empty-list","records":[],"stream_events":[],"expect":{"error":"invalid_argument"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"event-only","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":0,"offsets":[],"replayed":false}}},
+        {"op":"read","session":"s","expect":{"tail_offset":0,"records":[]}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}],"next_offset":1}}
+      ]
+    },
+    {
+      "id": "stream-only-appends-do-not-move-tail",
+      "description": "Stream-only appends leave the tail unchanged, may repeat the same expected_offset, and get consecutive stream offsets.",
+      "spec": ["SPEC.md:955-957 stream-only appends (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"rec","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"s1","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"s2","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"ok":{"next_offset":1,"offsets":[],"replayed":false}}},
+        {"op":"read","session":"s","expect":{"tail_offset":1,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"}]}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"},{"offset":1,"type":"text.delta","delta":"chunk-1"}],"next_offset":2,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "stream-only-append-checks-cas",
+      "description": "A stream-only append still checks expected_offset against the tail.",
+      "spec": ["SPEC.md:265-266 CAS check","SPEC.md:955-957 (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"rec","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"s1","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"error":"conflict"}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[],"next_offset":0}}
+      ]
+    },
+    {
+      "id": "outbox-commits-atomically-with-records",
+      "description": "Failed appends (CAS loss, idempotency mismatch) leave neither records nor stream events behind.",
+      "spec": ["SPEC.md:262-267 one transaction","SPEC.md:925 outbox (§5.12)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"good","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"cas-lost","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"error":"conflict"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"good","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":{"error":"idempotent_replay_mismatch"}},
+        {"op":"read","session":"s","expect":{"tail_offset":1,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"}]}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}],"next_offset":1,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "stream-pagination",
+      "description": "Stream offsets are 0-based and contiguous; next_offset is the resume cursor; reading at the end returns an empty page.",
+      "spec": ["SPEC.md:279 read_stream","SPEC.md:188-191 stream offsets (§2.6)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"k2","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"read_stream","session":"s","offset":0,"limit":2,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"},{"offset":1,"type":"text.delta","delta":"chunk-1"}],"next_offset":2,"up_to_date":false}},
+        {"op":"read_stream","session":"s","offset":2,"limit":2,"expect":{"events":[{"offset":2,"type":"text.delta","delta":"chunk-2"}],"next_offset":3,"up_to_date":true}},
+        {"op":"read_stream","session":"s","offset":3,"expect":{"events":[],"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "stream-page-up-to-date-at-exact-limit",
+      "description": "A page exactly limit long with nothing after it is up to date.",
+      "spec": ["SPEC.md:958-959 stream page flags (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"read_stream","session":"s","offset":0,"limit":2,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"},{"offset":1,"type":"text.delta","delta":"chunk-1"}],"next_offset":2,"up_to_date":true}},
+        {"op":"read_stream","session":"s","offset":0,"limit":1,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}],"next_offset":1,"up_to_date":false}}
+      ]
+    },
+    {
+      "id": "stream-read-from-middle",
+      "description": "Reading from a mid-stream offset returns only later events.",
+      "spec": ["SPEC.md:279 read_stream"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"k2","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"read_stream","session":"s","offset":1,"expect":{"events":[{"offset":1,"type":"text.delta","delta":"chunk-1"},{"offset":2,"type":"text.delta","delta":"chunk-2"}],"next_offset":3,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "read-from-offset",
+      "description": "read(from_offset) returns records with offset >= from_offset; tail_offset is always the session tail.",
+      "spec": ["SPEC.md:270 read"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"k2","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":3,"idempotency_key":"k3","records":[{"v":1,"type":"step.started","step_key":"run.t0.c3","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":4,"offsets":[3],"replayed":false}}},
+        {"op":"read","session":"s","from_offset":2,"expect":{"tail_offset":4,"records":[{"offset":2,"type":"step.started","step_key":"run.t0.c2"},{"offset":3,"type":"step.started","step_key":"run.t0.c3"}]}},
+        {"op":"read","session":"s","from_offset":4,"expect":{"tail_offset":4,"records":[]}}
+      ]
+    },
+    {
+      "id": "fork-inherits-prefix",
+      "description": "A fork sees source records with offset < at_offset, starts its tail at at_offset, appends independently, and leaves the source unchanged.",
+      "spec": ["SPEC.md:271-273 fork","SPEC.md:951-952 (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"k2","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":3,"idempotency_key":"k3","records":[{"v":1,"type":"step.started","step_key":"run.t0.c3","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":4,"offsets":[3],"replayed":false}}},
+        {"op":"fork","source":"s","at_offset":2,"new_session":"fork","expect":"ok"},
+        {"op":"read","session":"fork","expect":{"tail_offset":2,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"}]}},
+        {"op":"acquire_lease","session":"fork","ttl_s":60,"bind":"f1","expect":"ok"},
+        {"op":"append","session":"fork","token":"f1","expected_offset":2,"idempotency_key":"fork-append","records":[{"v":1,"type":"step.started","step_key":"run.t0.c99","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"read","session":"fork","expect":{"tail_offset":3,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"},{"offset":2,"type":"step.started","step_key":"run.t0.c99"}]}},
+        {"op":"read","session":"s","expect":{"tail_offset":4,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"},{"offset":2,"type":"step.started","step_key":"run.t0.c2"},{"offset":3,"type":"step.started","step_key":"run.t0.c3"}]}}
+      ]
+    },
+    {
+      "id": "fork-boundaries",
+      "description": "at_offset may be 0 (empty history) or the source tail (full history); the fork then appends at that offset.",
+      "spec": ["SPEC.md:271-273 fork"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"fork","source":"s","at_offset":0,"new_session":"f0","expect":"ok"},
+        {"op":"read","session":"f0","expect":{"tail_offset":0,"records":[]}},
+        {"op":"fork","source":"s","at_offset":2,"new_session":"f2","expect":"ok"},
+        {"op":"read","session":"f2","expect":{"tail_offset":2,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"}]}},
+        {"op":"acquire_lease","session":"f2","ttl_s":60,"bind":"x","expect":"ok"},
+        {"op":"append","session":"f2","token":"x","expected_offset":2,"idempotency_key":"k","records":[{"v":1,"type":"step.started","step_key":"run.t0.c5","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "fork-errors-are-conflict",
+      "description": "fork raises conflict for an existing target, an at_offset beyond the source tail, and an unknown source; failed forks create nothing.",
+      "spec": ["SPEC.md:272-273 fork","SPEC.md:951-952 fork errors (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"k2","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":3,"idempotency_key":"k3","records":[{"v":1,"type":"step.started","step_key":"run.t0.c3","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":4,"offsets":[3],"replayed":false}}},
+        {"op":"fork","source":"s","at_offset":2,"new_session":"fork-1","expect":"ok"},
+        {"op":"fork","source":"s","at_offset":2,"new_session":"fork-1","expect":{"error":"conflict"}},
+        {"op":"fork","source":"s","at_offset":99,"new_session":"fork-2","expect":{"error":"conflict"}},
+        {"op":"read","session":"fork-2","expect":{"tail_offset":0,"records":[]}},
+        {"op":"fork","source":"missing","at_offset":0,"new_session":"fork-3","expect":{"error":"conflict"}},
+        {"op":"read","session":"fork-3","expect":{"tail_offset":0,"records":[]}}
+      ]
+    },
+    {
+      "id": "fork-onto-source-name-rejected",
+      "description": "Forking onto the source's own name is forking onto an existing session and raises conflict.",
+      "spec": ["SPEC.md:272-273 fork"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"fork","source":"s","at_offset":1,"new_session":"s","expect":{"error":"conflict"}},
+        {"op":"read","session":"s","expect":{"tail_offset":1,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"}]}}
+      ]
+    },
+    {
+      "id": "forked-stream-starts-at-zero",
+      "description": "A fork inherits records but not the outbox: its stream starts empty and its first event has offset 0.",
+      "spec": ["SPEC.md:953-954 fork stream (§5.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"fork","source":"s","at_offset":1,"new_session":"fork","expect":"ok"},
+        {"op":"read_stream","session":"fork","offset":0,"expect":{"events":[],"next_offset":0}},
+        {"op":"acquire_lease","session":"fork","ttl_s":60,"bind":"f1","expect":"ok"},
+        {"op":"append","session":"fork","token":"f1","expected_offset":1,"idempotency_key":"k1","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":{"ok":{"next_offset":1,"offsets":[],"replayed":false}}},
+        {"op":"read_stream","session":"fork","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-1"}],"next_offset":1}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"events":[{"offset":0,"type":"text.delta","delta":"chunk-0"}],"next_offset":1}}
+      ]
+    },
+    {
+      "id": "compaction-anchored-read",
+      "description": "read_from_latest_compaction returns the latest compaction record with offset < tail and only records after it. A fork at an offset past the anchor inherits it; a fork at the anchor's offset does not.",
+      "spec": ["SPEC.md:276-278 read_from_latest_compaction","SPEC.md:273-274 inherited compactions"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":2,"idempotency_key":"k2","records":[{"v":1,"type":"step.started","step_key":"run.t0.c2","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":3,"offsets":[2],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":3,"idempotency_key":"k3","records":[{"v":1,"type":"step.started","step_key":"run.t0.c3","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":4,"offsets":[3],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":4,"idempotency_key":"compaction","records":[{"v":1,"type":"compaction","compacted_up_to_offset":3,"summary_messages":[{"role":"assistant","content":"summary"}],"manifest_snapshot":{"tools":[],"skills":[]},"recent_message_ids":[]}],"expect":{"ok":{"next_offset":5,"offsets":[4],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":5,"idempotency_key":"after","records":[{"v":1,"type":"step.started","step_key":"run.t0.c10","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":6,"offsets":[5],"replayed":false}}},
+        {"op":"read_from_latest_compaction","session":"s","expect":{"compaction":{"offset":4,"type":"compaction"},"records":[{"offset":5,"type":"step.started","step_key":"run.t0.c10"}],"tail_offset":6}},
+        {"op":"fork","source":"s","at_offset":6,"new_session":"fork-compacted","expect":"ok"},
+        {"op":"read_from_latest_compaction","session":"fork-compacted","expect":{"compaction":{"offset":4},"records":[{"offset":5,"step_key":"run.t0.c10"}],"tail_offset":6}},
+        {"op":"fork","source":"s","at_offset":4,"new_session":"fork-before","expect":"ok"},
+        {"op":"read_from_latest_compaction","session":"fork-before","expect":{"compaction":null,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"},{"offset":2,"type":"step.started","step_key":"run.t0.c2"},{"offset":3,"type":"step.started","step_key":"run.t0.c3"}],"tail_offset":4}}
+      ]
+    },
+    {
+      "id": "read-from-latest-compaction-without-anchor",
+      "description": "With no compaction record, every record is returned and compaction is null.",
+      "spec": ["SPEC.md:276-278 read_from_latest_compaction"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
+        {"op":"read_from_latest_compaction","session":"s","expect":{"compaction":null,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"}],"tail_offset":2}}
+      ]
+    }
+  ]
+}

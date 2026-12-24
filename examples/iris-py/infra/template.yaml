@@ -1,0 +1,366 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  iris durable agent core on AWS: Lambda container image, Function URL (IAM auth),
+  RDS Postgres in private subnets behind RDS Proxy, Secrets Manager credentials,
+  S3 artifacts bucket, and EventBridge Scheduler wake invokes.
+
+Parameters:
+  StageName:
+    Type: String
+    Default: dev
+    Description: Deployment stage suffix for resource names.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC containing the private subnets for Lambda and RDS.
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Private subnets (at least two across AZs) for RDS and Lambda. Egress to
+      OpenRouter/S3/Secrets Manager needs a NAT gateway or VPC endpoints.
+  LambdaImageUri:
+    Type: String
+    Description: ECR image URI for the iris Lambda container image (docker/Dockerfile.lambda).
+  LambdaMemorySize:
+    Type: Number
+    Default: 1024
+    MinValue: 128
+    MaxValue: 10240
+    Description: Lambda memory size (MB).
+  LambdaTimeout:
+    Type: Number
+    Default: 60
+    MinValue: 3
+    MaxValue: 70
+    Description: >-
+      Lambda timeout (seconds); deadline margin is subtracted from this at runtime.
+      Capped so that async retries (1 and 2 minutes) outlast a failed attempt's
+      timeout plus session lease (2 x timeout + 5 s) by at least 30 s.
+  LambdaReservedConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 0
+    Description: >-
+      Reserved concurrency caps simultaneous DB connections behind RDS Proxy and
+      absorbs the retryable 503 overload response when the pool is saturated.
+  CompactTokenThreshold:
+    Type: Number
+    Default: 2000
+    MinValue: 100
+    Description: Projected-token threshold for the default compaction policy.
+  PrincipalMap:
+    Type: String
+    Default: '{}'
+    Description: >-
+      JSON object mapping IAM caller ARN globs to
+      {"tenant_id": "...", "scopes": ["..."], "actor_id": "..."} for proxy events.
+  PostgresInstanceClass:
+    Type: String
+    Default: db.t4g.medium
+    Description: RDS Postgres instance class (Aurora Serverless v2 can be substituted).
+  PostgresEngineVersion:
+    Type: String
+    Default: '16.3'
+    Description: RDS Postgres engine version.
+  PostgresAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: RDS allocated storage in GB.
+  IrisModel:
+    Type: String
+    Default: anthropic/claude-sonnet-4.5
+    Description: OpenRouter model id.
+  OpenRouterApiKey:
+    Type: String
+    NoEcho: true
+    Description: OpenRouter API key. For production prefer a Secrets Manager ARN/SSM parameter.
+
+Resources:
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: iris Lambda container egress
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+
+  ProxySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: iris RDS Proxy ingress from Lambda
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 0.0.0.0/0
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: iris RDS Postgres ingress from RDS Proxy
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ProxySecurityGroup
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: iris private subnets for RDS Postgres
+      SubnetIds: !Ref PrivateSubnetIds
+
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: iris RDS Postgres master credentials
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "iris"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub '${AWS::StackName}-${StageName}-db'
+      DBName: iris
+      Engine: postgres
+      EngineVersion: !Ref PostgresEngineVersion
+      DBInstanceClass: !Ref PostgresInstanceClass
+      AllocatedStorage: !Ref PostgresAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DatabaseSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DatabaseSecret}:SecretString:password}}'
+      BackupRetentionPeriod: 7
+
+  RdsProxyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: rds.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: iris-rds-proxy-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecret
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+
+  DatabaseProxy:
+    Type: AWS::RDS::DBProxy
+    Properties:
+      DBProxyName: !Sub '${AWS::StackName}-${StageName}-proxy'
+      EngineFamily: POSTGRESQL
+      RoleArn: !GetAtt RdsProxyRole.Arn
+      VpcSubnetIds: !Ref PrivateSubnetIds
+      VpcSecurityGroupIds:
+        - !Ref ProxySecurityGroup
+      RequireTLS: true
+      Auth:
+        - AuthScheme: SECRETS
+          SecretArn: !Ref DatabaseSecret
+          IAMAuth: DISABLED
+
+  DatabaseProxyTargetGroup:
+    Type: AWS::RDS::DBProxyTargetGroup
+    Properties:
+      DBProxyName: !Ref DatabaseProxy
+      TargetGroupName: default
+      ConnectionPoolConfigurationInfo:
+        MaxConnectionsPercent: 100
+        MaxIdleConnectionsPercent: 50
+        ConnectionBorrowTimeout: 30
+      DBInstanceIdentifiers:
+        - !Ref Database
+
+  WakeScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-${StageName}-wakes'
+
+  WakeDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: iris-scheduler-invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-${StageName}'
+                  - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-${StageName}:*'
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt WakeDeadLetterQueue.Arn
+
+  IrisFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-${StageName}'
+      PackageType: Image
+      ImageUri: !Ref LambdaImageUri
+      Architectures:
+        - x86_64
+      MemorySize: !Ref LambdaMemorySize
+      Timeout: !Ref LambdaTimeout
+      ReservedConcurrentExecutions: !Ref LambdaReservedConcurrency
+      # Wakes are asynchronous invocations: a failed one (busy, transient error,
+      # crash or timeout) is retried with backoff, then dead-lettered. The retry
+      # delays are fixed by Lambda (about 60 s, then 120 s: 180 s in total), so
+      # LambdaTimeout.MaxValue keeps 2 x timeout + 5 s + 30 s margin within 180 s.
+      # MaximumEventAgeInSeconds must cover 3 attempts plus both delays
+      # (3 x 70 + 180 = 390 s); the rest is room for throttling backoff.
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+        MaximumEventAgeInSeconds: 3600
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt WakeDeadLetterQueue.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds: !Ref PrivateSubnetIds
+      Environment:
+        Variables:
+          IRIS_AGENT: examples.sap_agent
+          IRIS_MODEL_MODE: openrouter
+          IRIS_MODEL: !Ref IrisModel
+          IRIS_OPENROUTER_API_KEY: !Ref OpenRouterApiKey
+          IRIS_ALLOW_NETWORK: '1'
+          IRIS_RDS_SECRET_ARN: !Ref DatabaseSecret
+          IRIS_PG_HOST: !GetAtt DatabaseProxy.Endpoint
+          IRIS_PG_PORT: '5432'
+          IRIS_PG_DATABASE: iris
+          IRIS_ARTIFACTS_BUCKET: !Ref ArtifactsBucket
+          IRIS_SCHEDULER_MODE: eventbridge
+          IRIS_EB_TARGET_ARN: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-${StageName}'
+          IRIS_EB_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+          IRIS_EB_SCHEDULE_GROUP: !Sub '${AWS::StackName}-${StageName}-wakes'
+          IRIS_EB_DLQ_ARN: !GetAtt WakeDeadLetterQueue.Arn
+          IRIS_COMPACT_ENABLED: '1'
+          IRIS_COMPACT_TOKEN_THRESHOLD: !Ref CompactTokenThreshold
+          IRIS_RETRY_AFTER_MS: '1000'
+          IRIS_PRINCIPAL_MAP: !Ref PrincipalMap
+          IRIS_TRUST_BODY_PRINCIPAL: '0'
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref ArtifactsBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref DatabaseSecret
+            - Effect: Allow
+              Action:
+                - scheduler:CreateSchedule
+                - scheduler:DeleteSchedule
+                - scheduler:GetSchedule
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${AWS::StackName}-${StageName}-wakes/*'
+            - Effect: Allow
+              Action:
+                - iam:PassRole
+              Resource: !GetAtt SchedulerInvokeRole.Arn
+              Condition:
+                StringEquals:
+                  iam:PassedToService: scheduler.amazonaws.com
+
+  IrisFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt IrisFunction.Arn
+      AuthType: AWS_IAM
+
+  IrisFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IrisFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: AWS_IAM
+
+Outputs:
+  FunctionName:
+    Description: iris Lambda function name
+    Value: !Ref IrisFunction
+  FunctionUrl:
+    Description: IAM-auth Function URL (sign requests with SigV4 and lambda:InvokeFunctionUrl)
+    Value: !GetAtt IrisFunctionUrl.FunctionUrl
+  DatabaseProxyEndpoint:
+    Description: RDS Proxy endpoint used by the Lambda (port 5432)
+    Value: !GetAtt DatabaseProxy.Endpoint
+  DatabaseSecretArn:
+    Description: Secrets Manager secret holding RDS username/password
+    Value: !Ref DatabaseSecret
+  ArtifactsBucketName:
+    Description: S3 bucket for ArtifactRef spill
+    Value: !Ref ArtifactsBucket
+  WakeDeadLetterQueueUrl:
+    Description: Queue holding wake invocations whose retries were exhausted
+    Value: !Ref WakeDeadLetterQueue
+  WakeScheduleGroupName:
+    Description: EventBridge Scheduler group for iris wake schedules
+    Value: !Ref WakeScheduleGroup

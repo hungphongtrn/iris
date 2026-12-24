@@ -1,0 +1,854 @@
+"""HostBridge implementation: journaled, sequential host calls with replay safety.
+
+Every `tools.call` from a CodeMode script crosses this bridge. It is the only
+place in the core that dispatches side effects, so it owns the intent-first
+journaling protocol:
+
+* deterministic step keys `{run_id}.t{turn}.c{n}`;
+* `step.started` (with `args_hash`) committed BEFORE dispatch and
+  `step.completed` after;
+* replay of cached results, verified against tool + args_hash (mismatch fails
+  closed as `replay_diverged`);
+* safe tools re-execute after a crash, unsafe tools become an enriched
+  `Unconfirmed` result;
+* approval parking via :class:`~iris.core.errors.ParkExecutionError`;
+* `Pending` wake-ups bounded by `max_wakeups` and `restart_limit`.
+"""
+
+import base64
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, cast, override
+
+from pydantic import BaseModel
+
+from iris.core.canonical import args_hash, json_value, sanitize_mark, sanitize_text
+from iris.core.errors import AbortPassError, ParkExecutionError
+from iris.core.protocols import ArtifactStore, HostBridge, ToolContext, ToolRegistry
+from iris.core.types import (
+    AppendResult,
+    ApprovalDecided,
+    ArtifactRef,
+    AssistantMessage,
+    ClientStreamEvent,
+    ExecBudget,
+    ExecuteResultRecord,
+    JournalRecord,
+    LeaseToken,
+    LlmRequest,
+    Pending,
+    PendingHostCall,
+    Principal,
+    ReplayDiverged,
+    StepCompleted,
+    StepPending,
+    StepStarted,
+    StepUnconfirmed,
+    ToolCompletedEvent,
+    ToolParked,
+    ToolPolicy,
+    ToolStartedEvent,
+    TurnDoneRecord,
+    TurnFailedRecord,
+    TurnParkedRecord,
+    Unconfirmed,
+    UserMessageRecord,
+    WaitLimitExceeded,
+    WakeConsumed,
+    format_timestamp,
+)
+
+if TYPE_CHECKING:
+    from iris.core.protocols import Journal
+
+ABORT_DEADLINE = "deadline"
+ABORT_DELAY_PARK = "delay_park"
+ABORT_UNCONFIRMED = "unconfirmed"
+ABORT_REPLAY_DIVERGED = "replay_diverged"
+ABORT_MAX_TOOL_CALLS = "max_tool_calls_per_turn"
+ABORT_LEASE_LOST = "lease_lost"
+
+_STEP_RECORDS = (
+    StepStarted,
+    StepCompleted,
+    StepPending,
+    StepUnconfirmed,
+    ToolParked,
+)
+"""Journal records that carry a step_key/pass_id (the only ones step indexes need)."""
+"""Abort reason: an append was answered as a replay from another worker's commit.
+
+The step this worker was about to dispatch is already owned by a newer lease
+holder, so dispatching it here would execute one step_key twice.
+"""
+
+CrashHook = Callable[[str, str], None]
+"""Test hook: crash(point, step_key) raises to simulate the worker dying."""
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeContext:
+    """Immutable identity and budget for one execute pass.
+
+    `delay_parks` is the run's cumulative delay-park count at the start of the pass
+    (derived from the compaction anchor plus tail), so `max_wakeups` is enforced
+    across compaction. `lease_epoch` is an optional opaque lease identity mixed
+    into step idempotency keys.
+
+    SPEC §5.4.
+    """
+
+    session_id: str
+    run_id: str
+    turn: int
+    pass_id: str
+    start_n: int
+    principal: Principal
+    now_ts: str
+    budget: ExecBudget
+    delay_parks: int = 0
+    lease_epoch: str | None = None
+    calls_before: int = 0
+    """`tools.call`s a snapshot skips, still counted against the per-pass limit."""
+    past_deadline: Callable[[], bool] | None = None
+    """Asked before a retry dispatch; a passed deadline pauses the run instead."""
+
+
+def unconfirmed_for(registry: ToolRegistry, step_key: str, tool_name: str) -> Unconfirmed:
+    """Build the enriched Unconfirmed payload from the tool's spec.
+
+    SPEC §5.4.
+    """
+    spec = registry.get_tool(tool_name)
+    return Unconfirmed(
+        correlation_id=step_key,
+        verify_with=spec.verify_with if spec else None,
+        reconcile_note=spec.reconcile_note if spec else None,
+    )
+
+
+class SessionLog:
+    """Mutable view of a session log used for CAS appends during one drive().
+
+    Tracks the tail offset, stamps timestamps/run ids, derives deterministic
+    idempotency keys and keeps the in-memory record list in offset order so the
+    bridge can resolve earlier steps without re-reading the journal.
+
+    SPEC §5.1, §5.13.
+    """
+
+    def __init__(  # noqa: PLR0913  # one snapshot handle needs journal+identity+state
+        self,
+        journal: "Journal",
+        *,
+        session_id: str,
+        lease_token: LeaseToken,
+        records: list[JournalRecord],
+        tail_offset: int,
+        now_ts: str,
+        run_id: str | None = None,
+    ) -> None:
+        """Wrap an already-read journal snapshot for appends under one lease.
+
+        The record list is indexed once here (and kept up to date on every append)
+        so bridge and loop lookups by step key, pass id, call id or tool-call id are
+        O(1) instead of rescanning the whole log per host call.
+        """
+        self.journal = journal
+        self.session_id = session_id
+        self.lease_token = lease_token
+        self.records = records
+        self.tail_offset = tail_offset
+        self.now_ts = now_ts
+        self.run_id = run_id
+        self.step_records: dict[str, list[JournalRecord]] = {}
+        self.step_keys_by_pass: dict[str, set[str]] = {}
+        self.step_owners_by_prefix: dict[str, dict[str, str | None]] = {}
+        self.execute_result_counts: dict[str, int] = {}
+        self.assistant_messages: list[AssistantMessage] = []
+        self.turn_parks: list[TurnParkedRecord] = []
+        self.user_messages: list[UserMessageRecord] = []
+        self.assistant_messages_by_run: dict[str, list[AssistantMessage]] = {}
+        self.llm_requests_by_run: dict[str, list[LlmRequest]] = {}
+        self.user_messages_by_run: dict[str, list[UserMessageRecord]] = {}
+        self.approval_decisions: dict[str, ApprovalDecided] = {}
+        self.tool_parked: dict[str, ToolParked] = {}
+        self.tool_parked_by_wake: dict[str, ToolParked] = {}
+        self.consumed_delay_wakes: set[str] = set()
+        self.terminal_run_ids: set[str] = set()
+        for record in records:
+            self._index(record)
+
+    def _index(self, record: JournalRecord) -> None:
+        """Add one record to the lookup indexes (offset-ordered records only)."""
+        self._index_step(record)
+        self._index_record(record)
+
+    def _index_step(self, record: JournalRecord) -> None:
+        """Index a record carrying a step_key under its step, pass and turn prefix."""
+        if not isinstance(record, _STEP_RECORDS):
+            return
+        step_key = record.step_key
+        self.step_records.setdefault(step_key, []).append(record)
+        pass_id = record.pass_id
+        if pass_id is not None:
+            self.step_keys_by_pass.setdefault(pass_id, set()).add(step_key)
+        prefix = step_key.rsplit(".c", 1)[0] if ".c" in step_key else step_key
+        self.step_owners_by_prefix.setdefault(prefix, {})[step_key] = pass_id
+
+    def _index_record(self, record: JournalRecord) -> None:
+        """Index one record by kind (conversation records first, then control records)."""
+        if isinstance(record, ExecuteResultRecord):
+            current = self.execute_result_counts.get(record.tool_call_id, 0)
+            self.execute_result_counts[record.tool_call_id] = current + 1
+        elif isinstance(record, AssistantMessage):
+            self.assistant_messages.append(record)
+            if record.run_id is not None:
+                self.assistant_messages_by_run.setdefault(record.run_id, []).append(record)
+        elif isinstance(record, LlmRequest):
+            if record.run_id is not None:
+                self.llm_requests_by_run.setdefault(record.run_id, []).append(record)
+        elif isinstance(record, TurnParkedRecord):
+            self.turn_parks.append(record)
+        else:
+            self._index_control(record)
+
+    def _index_control(self, record: JournalRecord) -> None:
+        """Index park/approval/wake/terminal records."""
+        if isinstance(record, UserMessageRecord):
+            self.user_messages.append(record)
+            if record.run_id is not None:
+                self.user_messages_by_run.setdefault(record.run_id, []).append(record)
+        elif isinstance(record, ApprovalDecided):
+            self.approval_decisions[record.call_id] = record
+        elif isinstance(record, ToolParked):
+            self.tool_parked[record.call_id] = record
+            self.tool_parked_by_wake[record.wake_id] = record
+        elif isinstance(record, WakeConsumed):
+            if record.reason == "delay":
+                self.consumed_delay_wakes.add(record.wake_id)
+        elif isinstance(record, (TurnDoneRecord, TurnFailedRecord)) and record.run_id is not None:
+            self.terminal_run_ids.add(record.run_id)
+
+    def stamp(self, record: JournalRecord) -> JournalRecord:
+        """Stamp missing ts/run_id fields on a record before it is appended."""
+        update: dict[str, object] = {}
+        if record.ts is None:
+            update["ts"] = self.now_ts
+        if record.run_id is None and self.run_id is not None:
+            update["run_id"] = self.run_id
+        return record.model_copy(update=update) if update else record
+
+    def append(
+        self,
+        records: list[JournalRecord],
+        stream_events: list[ClientStreamEvent] | None = None,
+        *,
+        key: str,
+        fence: bool = False,
+    ) -> AppendResult:
+        """Atomically append records + outbox events with a deterministic key.
+
+        The idempotency key is derived from the session, the observed tail, the
+        lease token and the caller's action key. Including the lease token means a
+        worker whose lease was fenced by a newer invocation can never have its
+        append deduped against (and mistaken for) the new worker's commit.
+
+        Args:
+            records: Records to append.
+            stream_events: Client-safe stream events committed atomically.
+            key: Deterministic action key for this logical append.
+            fence: When True, a replayed append (another worker already committed
+                this exact key) raises AbortPassError(ABORT_LEASE_LOST) instead of
+                returning; the caller must not dispatch the step.
+
+        Returns:
+            The AppendResult for a fresh commit (or a harmless replay when not fenced).
+
+        Raises:
+            AbortPassError: `fence` was set and the append was answered as a replay.
+        """
+        stamped = [self.stamp(record) for record in records]
+        idempotency = f"{self.session_id}:{self.tail_offset}:{self.lease_token}:{key}"
+        result = self.journal.append(
+            self.session_id,
+            self.tail_offset,
+            self.lease_token,
+            idempotency,
+            stamped,
+            stream_events or None,
+        )
+        if result.replayed:
+            if fence:
+                raise AbortPassError(ABORT_LEASE_LOST)
+            return result
+        for record, offset in zip(stamped, result.offsets, strict=True):
+            stamped_record = record.model_copy(update={"offset": offset})
+            self.records.append(stamped_record)
+            self._index(stamped_record)
+        self.tail_offset = result.next_offset
+        return result
+
+
+class JournalBridge(HostBridge):
+    """Sequential HostBridge that journals every tools.call step.
+
+    SPEC §5.4, §5.5.
+    """
+
+    def __init__(
+        self,
+        log: SessionLog,
+        context: BridgeContext,
+        registry: ToolRegistry,
+        artifacts: ArtifactStore,
+        *,
+        crash: CrashHook | None = None,
+    ) -> None:
+        """Create a bridge for one execute pass (fresh passes start at context.start_n)."""
+        self._log = log
+        self._ctx = context
+        self._registry = registry
+        self._artifacts = artifacts
+        self._crash = crash
+        self._n = context.start_n
+        self._calls = context.calls_before
+        self._parks_this_pass = 0
+        self._visited: set[str] = set()
+
+    @property
+    def visited(self) -> set[str]:
+        """Step keys this pass reached (used for replay-completeness checks)."""
+        return set(self._visited)
+
+    @property
+    def next_index(self) -> int:
+        """Step number after the last `tools.call`, journaled or not."""
+        return self._n
+
+    # ------------------------------------------------------------------ host fns
+
+    @override
+    def call(self, fn_name: str, args: dict[str, object]) -> object:
+        """Serve one host call: discovery reads directly, tools.call through replay."""
+        if fn_name == "tools.call":
+            return self._tool_call(str(args.get("name", "")), _mapping(args.get("args")))
+        return self._discovery(fn_name, args)
+
+    def _discovery(self, fn_name: str, args: dict[str, object]) -> object:
+        """Serve a non-journaled discovery host function from registry/artifacts.
+
+        SPEC §3.3.
+        """
+        if fn_name == "tools.search":
+            query = str(args.get("query", ""))
+            specs = sorted(self._registry.search_tools(query), key=lambda spec: spec.name)
+            return [spec.model_dump(mode="json") for spec in specs]
+        if fn_name == "tools.describe":
+            return _spec_json(self._registry.get_tool(str(args.get("name", ""))))
+        if fn_name == "skills.load":
+            return _spec_json(self._registry.get_skill(str(args.get("name", ""))))
+        if fn_name == "artifacts.read":
+            return self._read_artifact(str(args.get("artifact_id", "")))
+        return {"status": "error", "code": "unknown_host_function", "fn": fn_name}
+
+    def _read_artifact(self, artifact_id: str) -> object:
+        """Return UTF-8 text when decodable, else a base64 envelope, or an error dict.
+
+        SPEC §3.3, §5.10.
+        """
+        try:
+            data = self._artifacts.get(artifact_id)
+        except Exception:  # noqa: BLE001  # store errors become tool-visible JSON, not crashes
+            return {"status": "error", "code": "artifact_not_found", "artifact_id": artifact_id}
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"encoding": "base64", "data": base64.b64encode(data).decode("ascii")}
+
+    # ------------------------------------------------------------------ tools.call
+
+    def _tool_call(self, tool_name: str, tool_args: dict[str, object]) -> object:
+        """Resolve or dispatch one tools.call according to its journaled state.
+
+        Names and arguments come from sandboxed script code, so they are sanitized
+        before hashing/journaling: NUL or a lone surrogate must never reach the
+        journal adapter as a database error. Arguments that are not JSON values are
+        answered with `invalid_arguments` and never dispatched.
+
+        SPEC §5.4.
+        """
+        tool_name = sanitize_text(tool_name)
+        self._calls += 1
+        if self._calls > self._ctx.budget.max_tool_calls_per_turn:
+            raise AbortPassError(ABORT_MAX_TOOL_CALLS)
+        step_key = f"{self._ctx.run_id}.t{self._ctx.turn}.c{self._n}"
+        self._n += 1
+        self._visited.add(step_key)
+        try:
+            tool_args = cast("dict[str, object]", json_value(tool_args))
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "code": "invalid_arguments",
+                "tool": tool_name,
+                "detail": str(exc),
+            }
+        digest = args_hash(tool_name, tool_args)
+        records = self._records_for(step_key)
+        self._verify_started(records, step_key, tool_name, digest)
+        completed = [r for r in records if isinstance(r, StepCompleted)]
+        if completed:
+            return self._replay_completed(completed[-1])
+        unconfirmed = [r for r in records if isinstance(r, StepUnconfirmed)]
+        if unconfirmed:
+            raise AbortPassError(ABORT_UNCONFIRMED, payload=unconfirmed[-1].unconfirmed)
+        pending = [r for r in records if isinstance(r, StepPending)]
+        if pending and not self._unsafe_retry_interrupted(tool_name, records, pending[-1]):
+            return self._replay_pending(step_key, tool_name, tool_args, digest, pending[-1])
+        if any(isinstance(r, StepStarted) for r in records):
+            return self._replay_interrupted(step_key, tool_name, tool_args, digest, records)
+        return self._resolve_fresh(step_key, tool_name, tool_args, digest, records)
+
+    def _records_for(self, step_key: str) -> list[JournalRecord]:
+        """All journal records for one step key, in offset order (indexed lookup)."""
+        return self._log.step_records.get(step_key, [])
+
+    def _verify_started(
+        self, records: list[JournalRecord], step_key: str, tool_name: str, digest: str
+    ) -> None:
+        """Fail closed when a replayed call no longer matches a journaled attempt."""
+        for record in records:
+            if isinstance(record, StepStarted) and (
+                record.tool != tool_name or record.args_hash != digest
+            ):
+                self._diverge(step_key, tool_name, "step identity mismatch")
+
+    def _unsafe_retry_interrupted(
+        self, tool_name: str, records: list[JournalRecord], pending: StepPending
+    ) -> bool:
+        """True when an unsafe tool's post-wake retry started and never finished."""
+        spec = self._registry.get_tool(tool_name)
+        if (spec.policy if spec else ToolPolicy()).replay == "safe":
+            return False
+        return any(
+            isinstance(r, StepStarted) and (r.offset or 0) > (pending.offset or 0) for r in records
+        )
+
+    def _replay_completed(self, completed: StepCompleted) -> object:
+        """Return a cached completed result (identity already verified).
+
+        SPEC §5.5.
+        """
+        if completed.artifact is not None:
+            return completed.artifact.model_dump(mode="json")
+        return completed.result
+
+    def _own_wake_fired(self, pending: StepPending) -> bool:
+        """True when the delay park made for this pending step had its wake consumed."""
+        for park in reversed(self._log.turn_parks):
+            if (park.offset or 0) <= (pending.offset or 0):
+                break
+            if park.reason == "delay" and park.wake_id in self._log.consumed_delay_wakes:
+                return True
+        return False
+
+    def _replay_pending(
+        self,
+        step_key: str,
+        tool_name: str,
+        tool_args: dict[str, object],
+        digest: str,
+        pending: StepPending,
+    ) -> object:
+        """Retry a pending call after its wake, or re-park without dispatching.
+
+        SPEC §5.5.
+        """
+        if not self._own_wake_fired(pending):
+            payload = {"step_key": step_key, "wake_at": pending.wake_at, "note": pending.note}
+            raise AbortPassError(ABORT_DELAY_PARK, payload=payload)
+        # A crash inside an earlier retry leaves its step.started behind; count it.
+        started = [r.attempt for r in self._records_for(step_key) if isinstance(r, StepStarted)]
+        attempt = max(pending.attempt, *started, 0) + 1
+        if attempt > self._ctx.budget.restart_limit:
+            return self._finish_with_error(step_key, tool_name, "restart_limit_exceeded")
+        return self._retry(step_key, tool_name, tool_args, digest, attempt)
+
+    def _replay_interrupted(
+        self,
+        step_key: str,
+        tool_name: str,
+        tool_args: dict[str, object],
+        digest: str,
+        records: list[JournalRecord],
+    ) -> object:
+        """Handle a crash after step.started: safe re-exec or fail-closed unconfirmed.
+
+        SPEC §5.5.
+        """
+        spec = self._registry.get_tool(tool_name)
+        policy = spec.policy if spec else ToolPolicy()
+        attempts = sum(isinstance(r, (StepStarted, StepPending)) for r in records)
+        if policy.replay == "safe":
+            if attempts >= self._ctx.budget.restart_limit:
+                return self._finish_with_error(step_key, tool_name, "restart_limit_exceeded")
+            return self._retry(step_key, tool_name, tool_args, digest, attempts + 1)
+        unconfirmed = unconfirmed_for(self._registry, step_key, tool_name)
+        self._unconfirm(step_key, tool_name, digest, unconfirmed, reason="worker_interrupted")
+        raise AbortPassError(ABORT_UNCONFIRMED, payload=unconfirmed)
+
+    def _retry(
+        self,
+        step_key: str,
+        tool_name: str,
+        tool_args: dict[str, object],
+        digest: str,
+        attempt: int,
+    ) -> object:
+        """Dispatch another attempt of a step, unless the deadline has passed."""
+        if self._ctx.past_deadline is not None and self._ctx.past_deadline():
+            raise AbortPassError(ABORT_DEADLINE)
+        self._start(step_key, tool_name, digest, attempt)
+        return self._dispatch(step_key, tool_name, tool_args, digest, attempt)
+
+    def _resolve_fresh(
+        self,
+        step_key: str,
+        tool_name: str,
+        tool_args: dict[str, object],
+        digest: str,
+        records: list[JournalRecord],
+    ) -> object:
+        """Resolve a call with no terminal step record (fresh or approval-parked)."""
+        spec = self._registry.get_tool(tool_name)
+        handler = self._registry.get_handler(tool_name)
+        if spec is None:
+            return {"status": "error", "code": "unknown_tool", "tool": tool_name}
+        if handler is None:
+            return {"status": "error", "code": "tool_unavailable", "tool": tool_name}
+        parked = [r for r in records if isinstance(r, ToolParked)]
+        if spec.policy.approval == "required":
+            outcome = self._approval_gate(step_key, tool_name, tool_args, parked)
+            if outcome is not None:
+                return outcome
+        self._start(step_key, tool_name, digest, 1)
+        return self._dispatch(step_key, tool_name, tool_args, digest, 1, handler=handler)
+
+    def _approval_gate(
+        self,
+        step_key: str,
+        tool_name: str,
+        tool_args: dict[str, object],
+        parked: list[ToolParked],
+    ) -> object | None:
+        """Park for approval, reject, or return None when the call may dispatch.
+
+        SPEC §5.7.
+        """
+        pending = PendingHostCall(
+            fn="tools.call", args={"name": tool_name, "args": tool_args}, step_key=step_key
+        )
+        if not parked:
+            raise ParkExecutionError(pending)
+        last = parked[-1]
+        decision = self._decision_for(last.call_id)
+        if decision is None:
+            raise ParkExecutionError(pending)
+        if decision.decision == "rejected":
+            return {"status": "rejected", "call_id": last.call_id, "reason": decision.reason}
+        if last.tool != tool_name or last.args != tool_args:
+            self._diverge(step_key, tool_name, "approved call arguments changed")
+        return None
+
+    def _decision_for(self, call_id: str) -> ApprovalDecided | None:
+        """Latest approval decision for a parked call id (indexed lookup)."""
+        return self._log.approval_decisions.get(call_id)
+
+    # ------------------------------------------------------------------ dispatch
+
+    def _dispatch(  # noqa: PLR0913  # step identity + args + digest + attempt
+        self,
+        step_key: str,
+        tool_name: str,
+        tool_args: dict[str, object],
+        digest: str,
+        attempt: int,
+        *,
+        handler: Callable[..., object] | None = None,
+    ) -> object:
+        """Call the tool handler, journaling its outcome (or failing closed).
+
+        SPEC §5.4.
+        """
+        resolved = handler or self._registry.get_handler(tool_name)
+        spec = self._registry.get_tool(tool_name)
+        policy = spec.policy if spec else ToolPolicy()
+        if resolved is None:
+            return {"status": "error", "code": "tool_unavailable", "tool": tool_name}
+        self._crash_point("after_step.started", step_key)
+        try:
+            result = resolved(
+                tool_args,
+                ToolContext(
+                    principal=self._ctx.principal,
+                    correlation_id=step_key,
+                    session_id=self._ctx.session_id,
+                ),
+            )
+        except (AbortPassError, ParkExecutionError):
+            raise
+        except Exception as exc:  # noqa: BLE001  # tool failures are data: retry or unconfirm
+            return self._handle_tool_exception(
+                step_key, tool_name, tool_args, digest, attempt, policy=policy, exc=exc
+            )
+        self._crash_point("before_step.completed", step_key)
+        return self._record_result(
+            step_key, tool_name, digest, attempt, policy=policy, result=result
+        )
+
+    def _handle_tool_exception(  # noqa: PLR0913  # step identity + attempt + policy + error
+        self,
+        step_key: str,
+        tool_name: str,
+        tool_args: dict[str, object],
+        digest: str,
+        attempt: int,
+        *,
+        policy: ToolPolicy,
+        exc: Exception,
+    ) -> object:
+        """Unsafe exception -> unconfirmed abort; safe -> bounded retry."""
+        if policy.replay == "unsafe":
+            unconfirmed = unconfirmed_for(self._registry, step_key, tool_name)
+            self._unconfirm(step_key, tool_name, digest, unconfirmed, reason="tool_exception")
+            raise AbortPassError(ABORT_UNCONFIRMED, payload=unconfirmed) from exc
+        if attempt < self._ctx.budget.restart_limit:
+            return self._retry(step_key, tool_name, tool_args, digest, attempt + 1)
+        return self._finish_with_error(
+            step_key, tool_name, "restart_limit_exceeded", detail=str(exc)
+        )
+
+    def _record_result(  # noqa: PLR0913  # step identity + attempt + policy + result
+        self,
+        step_key: str,
+        tool_name: str,
+        digest: str,
+        attempt: int,
+        *,
+        policy: ToolPolicy,
+        result: object,
+    ) -> object:
+        """Journal a handler return: Pending, ArtifactRef or a plain JSON value.
+
+        SPEC §5.4.
+        """
+        if isinstance(result, Pending):
+            wake_at = _utc_timestamp(result.wake_at)
+            if wake_at is None:
+                return self._finish_with_error(step_key, tool_name, "invalid_wake_at")
+            pending = result.model_copy(update={"wake_at": wake_at})
+            return self._record_pending(step_key, tool_name, attempt, pending)
+        if isinstance(result, ArtifactRef):
+            self._log.append(
+                [StepCompleted(step_key=step_key, artifact=result, pass_id=self._ctx.pass_id)],
+                [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="ok")],
+                key=f"step.completed:{step_key}",
+            )
+            return result.model_dump(mode="json")
+        try:
+            value = json_value(result)
+        except ValueError as exc:
+            return self._reject_result(step_key, tool_name, digest, policy, str(exc))
+        mark = sanitize_mark(result.model_dump() if isinstance(result, BaseModel) else result)
+        self._log.append(
+            [
+                StepCompleted(
+                    step_key=step_key,
+                    result=value,
+                    pass_id=self._ctx.pass_id,
+                    sanitized=mark.sanitized,
+                    raw_sha256=mark.raw_sha256,
+                )
+            ],
+            [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="ok")],
+            key=f"step.completed:{step_key}",
+        )
+        return value
+
+    def _reject_result(
+        self, step_key: str, tool_name: str, digest: str, policy: ToolPolicy, problem: str
+    ) -> object:
+        """The handler ran but returned no JSON value: error if safe, else unconfirmed."""
+        if policy.replay == "safe":
+            return self._finish_with_error(step_key, tool_name, "invalid_result", detail=problem)
+        unconfirmed = unconfirmed_for(self._registry, step_key, tool_name)
+        reason = f"invalid_result: {problem}"
+        self._unconfirm(step_key, tool_name, digest, unconfirmed, reason=reason)
+        raise AbortPassError(ABORT_UNCONFIRMED, payload=unconfirmed)
+
+    def _record_pending(
+        self, step_key: str, tool_name: str, attempt: int, pending: Pending
+    ) -> object:
+        """Park on Pending unless max_wakeups is exhausted (then return WaitLimitExceeded).
+
+        SPEC §5.4, §5.7.
+        """
+        delay_parks = self._ctx.delay_parks + self._parks_this_pass
+        if delay_parks >= self._ctx.budget.max_wakeups:
+            limited = WaitLimitExceeded(note=pending.note)
+            self._log.append(
+                [
+                    StepCompleted(
+                        step_key=step_key,
+                        result=limited.model_dump(mode="json"),
+                        pass_id=self._ctx.pass_id,
+                    )
+                ],
+                [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="ok")],
+                key=f"step.completed:{step_key}",
+            )
+            return limited.model_dump(mode="json")
+        self._log.append(
+            [
+                StepPending(
+                    sanitized=pending.sanitized,
+                    raw_sha256=pending.raw_sha256,
+                    step_key=step_key,
+                    tool=tool_name,
+                    wake_at=pending.wake_at,
+                    note=pending.note,
+                    attempt=attempt,
+                    pass_id=self._ctx.pass_id,
+                )
+            ],
+            key=f"step.pending:{step_key}",
+        )
+        self._parks_this_pass += 1
+        payload = {"step_key": step_key, "wake_at": pending.wake_at, "note": pending.note}
+        raise AbortPassError(ABORT_DELAY_PARK, payload=payload)
+
+    # ------------------------------------------------------------------ helpers
+
+    def _start(self, step_key: str, tool_name: str, digest: str, attempt: int) -> None:
+        """Journal step.started and stream tool.started BEFORE dispatch.
+
+        The append is fenced: if it is answered as an idempotent replay, another
+        worker already committed this step under a newer lease, so this pass aborts
+        without dispatching the tool (never execute one step_key twice).
+        """
+        self._log.append(
+            [
+                StepStarted(
+                    step_key=step_key,
+                    tool=tool_name,
+                    args_hash=digest,
+                    attempt=attempt,
+                    pass_id=self._ctx.pass_id,
+                )
+            ],
+            [ToolStartedEvent(step_key=step_key, tool=tool_name)],
+            key=f"step.started:{step_key}:{attempt}",
+            fence=True,
+        )
+
+    def _unconfirm(
+        self,
+        step_key: str,
+        tool_name: str,
+        digest: str,
+        unconfirmed: Unconfirmed,
+        *,
+        reason: str,
+    ) -> None:
+        """Journal step.unconfirmed and stream tool.completed(unconfirmed).
+
+        SPEC §5.5.
+        """
+        self._log.append(
+            [
+                StepUnconfirmed(
+                    step_key=step_key,
+                    tool=tool_name,
+                    args_hash=digest,
+                    unconfirmed=unconfirmed,
+                    reason=reason,
+                    pass_id=self._ctx.pass_id,
+                )
+            ],
+            [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="unconfirmed")],
+            key=f"step.unconfirmed:{step_key}",
+        )
+
+    def _finish_with_error(
+        self, step_key: str, tool_name: str, code: str, detail: str | None = None
+    ) -> object:
+        """Journal a terminal error result and return its JSON."""
+        result: dict[str, object] = {"status": "error", "code": code, "step_key": step_key}
+        if detail is not None:
+            result["detail"] = sanitize_text(detail)
+        mark = sanitize_mark(detail)
+        self._log.append(
+            [
+                StepCompleted(
+                    step_key=step_key,
+                    result=result,
+                    pass_id=self._ctx.pass_id,
+                    sanitized=mark.sanitized,
+                    raw_sha256=mark.raw_sha256,
+                )
+            ],
+            [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="error")],
+            key=f"step.completed:{step_key}:error",
+        )
+        return result
+
+    def _diverge(self, step_key: str, tool_name: str, detail: str) -> None:
+        """Fail closed: abort the pass with a ReplayDiverged payload."""
+        payload = ReplayDiverged(step_key=step_key, tool=tool_name, detail=detail)
+        raise AbortPassError(ABORT_REPLAY_DIVERGED, payload=payload)
+
+    def _crash_point(self, point: str, step_key: str) -> None:
+        """Invoke the injected crash hook (tests simulate the worker dying here)."""
+        if self._crash is not None:
+            self._crash(point, step_key)
+
+
+def _utc_timestamp(value: str) -> str | None:
+    """A tool's `wake_at` in UTC (no timezone means UTC), or None when unreadable."""
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return format_timestamp(moment)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _spec_json(spec: object) -> object:
+    """Dump a spec to JSON, or return an unknown-tool error when absent."""
+    if spec is None:
+        return {"status": "error", "code": "unknown_tool"}
+    if isinstance(spec, BaseModel):
+        return spec.model_dump(mode="json")
+    return spec
+
+
+def _mapping(value: object) -> dict[str, object]:
+    """Coerce a host-call argument to a string-keyed mapping."""
+    if isinstance(value, dict):
+        return {str(key): item for key, item in value.items()}
+    return {}
+
+
+__all__ = [
+    "ABORT_DELAY_PARK",
+    "ABORT_MAX_TOOL_CALLS",
+    "ABORT_REPLAY_DIVERGED",
+    "ABORT_UNCONFIRMED",
+    "BridgeContext",
+    "CrashHook",
+    "JournalBridge",
+    "SessionLog",
+]

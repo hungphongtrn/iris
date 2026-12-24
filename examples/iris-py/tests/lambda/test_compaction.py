@@ -1,0 +1,67 @@
+"""Compaction wiring: the Lambda runtime has a default policy and summarizer."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from lambda_helpers import drive, make_memory_runtime, user_input
+
+from iris.adapters.lambda_.summarizer import DeterministicSummarizer, ModelSummarizer
+from iris.adapters.memory import MockModelClient
+from iris.core.errors import ModelCallError
+from iris.core.loop import TokenThresholdPolicy
+from iris.core.types import ChatMessage, CompactionRecord, FunctionCall, ToolCall
+
+
+def test_deterministic_summary_is_wire_valid() -> None:
+    """Summary messages are system/user/assistant only, non-empty, no tool calls."""
+    summarizer = DeterministicSummarizer()
+    messages = [
+        ChatMessage(role="system", content="sys"),
+        ChatMessage(role="user", content="please change order 4711"),
+        ChatMessage(
+            role="assistant",
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="c1",
+                    function=FunctionCall(name="execute", arguments='{"code": "x"}'),
+                )
+            ],
+        ),
+        ChatMessage(role="tool", tool_call_id="c1", content="changed"),
+        ChatMessage(role="assistant", content="done: order 4711 is quantity 20"),
+    ]
+    summary = summarizer.summarize(messages)
+    assert summary
+    for message in summary:
+        assert message.role in {"system", "user", "assistant"}
+        assert message.tool_calls is None
+        assert (message.content or "") != ""
+
+
+def test_model_summarizer_falls_back_when_the_model_fails() -> None:
+    """A summarizer model error must not fail the turn or lose the history."""
+    failing = MockModelClient([ModelCallError("model down", retryable=False)])
+    summarizer = ModelSummarizer(model=failing, model_id="mock/model")
+    summary = summarizer.summarize([ChatMessage(role="user", content="hello")])
+    assert summary[0].role == "system"
+    assert "hello" in (summary[0].content or "")
+
+
+def test_drive_compacts_and_continues_when_the_policy_triggers() -> None:
+    """With a low threshold the runtime appends a compaction anchor and keeps going."""
+    runtime = make_memory_runtime()
+    runtime = replace(
+        runtime,
+        compaction_policy=TokenThresholdPolicy(threshold=1),
+        summarizer=DeterministicSummarizer(),
+    )
+    for turn in range(2):
+        response = drive(runtime, "sess-compact", user_input(f"turn {turn}"))
+        assert response["ok"] is True, response
+    records = runtime.journal.read("sess-compact").records
+    compactions = [record for record in records if isinstance(record, CompactionRecord)]
+    assert compactions
+    assert compactions[-1].summary_messages
+    assert all(message.role == "system" for message in compactions[-1].summary_messages)
