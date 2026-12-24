@@ -227,8 +227,8 @@ def test_streaming_text_deltas_and_aggregated_response() -> None:
     assert result.response.usage is not None
     assert result.response.usage.cost == 0.12
     assert result.cost_usd == 0.12
-    assert isinstance(result.raw_response["stream_chunks"], list)
-    assert len(result.raw_response["stream_chunks"]) >= len(deltas)
+    assert "stream_chunks" not in result.raw_response
+    assert result.raw_response["choices"][0]["message"]["content"] == "hello streaming world"
     assert server.request_bodies[0]["stream"] is True
 
 

@@ -11,6 +11,7 @@ SPEC.md disagree, SPEC.md wins and this file has a bug.
 | `schema_cases.json` | Safe-string and identifier rules of the wire models (SPEC §2.8) | 3 |
 | `vectors.json` | `drive()` behaviour against scripted fakes (SPEC §5) | 4 to 9 |
 | `journal.json` | `Journal` backend contract (SPEC §3.1, §5.13) | 12 |
+| `host.json` | Host liveness: every accepted run and park progresses without client input (SPEC §3.6) | 13 |
 
 ## 1. Files, versioning, results
 
@@ -22,7 +23,7 @@ SPEC.md disagree, SPEC.md wins and this file has a bug.
   vector key, step key, tool key, behaviour type or model-script kind not defined below) instead
   of ignoring it. An ignored assertion is a silently passing test.
 - Entry names are unique within a file and are the identifiers to report.
-- Not checkable with JSON data, so not covered here: wake scheduling and delivery retries by the
+- Not checkable with JSON data, so not covered here: delivery backoff and dead-lettering by the
   host (SPEC §3.6), the `Summarizer` and `ModelClient` wire contracts, a compactor running outside
   `drive()` (SPEC §5.8), `ToolPolicy` validation at registration (SPEC §2.1), the lease padding and
   the propagation of `deadline_at` to models, tools and sandboxes (SPEC §5.11), and
@@ -89,6 +90,9 @@ fed to the model), or else verify the case at the point where the port's string 
 represent the value (the case then passes only if its verdict is a rejection, which is
 `valid: false` here). Do not let a replacement character stand in for the surrogate.
 
+The same applies to `vectors.json`: one vector splits a surrogate pair over two streamed pieces, as
+the lone escapes `\ud83d` and `\ude00`.
+
 ## 4. `vectors.json`: structure
 
 A vector is a self-contained scenario: a deployment (tools, skills, scripted model, sandbox,
@@ -108,6 +112,8 @@ afterwards. Vector keys:
 | `compaction_threshold` | Enables compaction (section 5). Absent: no compaction policy and no summarizer. |
 | `sandbox` | `"snapshot"` selects the snapshot-capable fake sandbox; otherwise the fake sandbox has `supports_snapshot = false`. |
 | `sandbox_result` | The sandbox ignores the script and returns this result (section 6.2). |
+| `inline_limit_bytes` | Host setting of SPEC §5.10. Default 262144. |
+| `max_snapshot_bytes` | Host setting of SPEC §5.10. Default none. |
 | `expect_final_record_types` | After the last step, every listed record type appears at least once in the journal of the session of the last step. |
 
 ## 5. Fixture: the deployment every vector runs in
@@ -156,10 +162,25 @@ non-retryable `ModelCallError("no scripted model response left")`. Elements:
 
 | `kind` | Fields | The fake model |
 |---|---|---|
-| `text` | `content`, optional `cost` | Returns an assistant message with that text and no tool calls. Emits one `model.text_delta` event carrying the whole text when it is non-empty. |
+| `text` | `content`, optional `cost` | A client that does not stream: hands over no pieces and returns an assistant message with that text and no tool calls. Its events hold one `model.text_delta` when the text is non-empty, which the core ignores (SPEC §3.4). |
+| `stream` | `pieces`, optional `cost`, `calls`, `content`, and at most one of `request_cancel_after`, `error_after` (with `message`, `retryable`), `crash_after` | A streaming client, see below. |
 | `tool_calls` | `calls`, optional `cost` | Returns an assistant message with no text and the listed tool calls; no delta event. |
 | `error` | `message`, `retryable` (default `true`) | Raises `ModelCallError(message, retryable)`. |
 | `aborted` | `content`, optional `reason` | Returns a message with that text and the events `model.text_delta(content)` then `model.generation_aborted(reason)`. |
+
+A `stream` element plays `pieces` (a list of strings) through the hooks of SPEC §3.4. For each `k`
+from 0 to the number of pieces, in order:
+
+1. if `k > 0`, call `on_text(pieces[k-1])`;
+2. if `crash_after == k`, the worker dies (`simulated_crash`, section 8.3);
+3. if `error_after == k`, raise `ModelCallError(message, retryable)` (`retryable` default `true`);
+4. if `request_cancel_after == k`, set the cancel flag of the open run;
+5. call `cancelled()`; if it returns true, raise a `ModelCallError`.
+
+So the fake asks `cancelled()` before the first piece and after each one. If nothing stopped it, it
+returns an assistant message whose text is `content` (default: the joined pieces) with the tool calls
+of `calls` (as for `tool_calls`; default none). A `content` that does not continue the pieces tests
+the mismatch rule of SPEC §5.3 Step B.
 
 `cost`, when present, is the response's `usage.cost` (reported cost in USD); otherwise the response
 has no usage. Every response has id `mock-response`, model `mock/model` and one choice. Raw request
@@ -238,7 +259,9 @@ increments a counter for the tool name; `expect_tool_calls` reads these counters
 | `sequence` | `values` (list of behaviours) | The k-th call (counting from 0) runs `values[min(k, len - 1)]`; the counter is per registered tool |
 
 Any behaviour may carry `advance_s`: before the handler body runs, the fake clock moves forward
-by that many seconds (it is added on top of the tool, outside the behaviour).
+by that many seconds (it is added on top of the tool, outside the behaviour). Any behaviour may
+carry `request_cancel: true`: while the handler runs, it sets the cancel flag of the open run (the
+`run_id` of the session's latest `user.message`).
 
 ## 8. Steps and the runner algorithm
 
@@ -266,6 +289,7 @@ For each step, in order:
    this point (so the `tamper_anchor_version` record from step 3 is not in the slice, while the
    `tamper_step_key` record from step 8 is).
 5. **Build the input** from `input` (section 8.4), after substituting placeholders (section 8.5).
+   If `request_cancel` is set, call the journal's `request_cancel(session, <its value>)` now.
 6. If `pre_lease`: acquire a lease on `session` for 60 seconds from now and hold it during the call.
 7. **Call** `drive(session, input, deps, budget, deadline_at)`. If `crash_at` is set, give the
    core a crash hook for this call (section 8.3). Catch the simulated crash and the unsupported
@@ -273,8 +297,8 @@ For each step, in order:
 8. If `tamper_step_key`: tamper with the journal (section 8.3).
 9. **Assert**, in this order (a failure fails the vector, naming the step index): `expect_artifact_spill`,
    the record/stream sequence checks, `expect_projection`, `expect_system_prompt`,
-   `expect_unique_call_ids`, `expect_execute_contents`, `expect_step_result`, `expect_record_fields`
-   and `expect_execute_content_fields`, `expect_outcome`, `expect_step_keys`,
+   `expect_unique_call_ids`, `expect_execute_contents`, `expect_step_result`, `expect_record_fields`,
+   `expect_stream_fields` and `expect_execute_content_fields`, `expect_outcome`, `expect_step_keys`,
    `expect_execute_statuses`, `expect_sanitized`, `expect_tool_calls`, and finally the invariants
    (section 10). The order does not change verdicts; it only decides which failure is reported.
 10. **Update `env`** when the call returned `TurnParked` (section 8.5).
@@ -289,7 +313,7 @@ returned, the vector fails.
 
 | Code | Raised when |
 |---|---|
-| `simulated_crash` | The injected worker death of `crash_at` or `crash_after_record` (section 8.3). |
+| `simulated_crash` | The injected worker death of `crash_at`, `crash_after_record` or a `stream` element's `crash_after` (sections 6.1, 8.3). |
 | `unsupported_anchor` | The latest compaction anchor's `anchor_version` is missing or not 2 (SPEC §5.8): the drive fails explicitly and appends nothing. |
 | `journal_integrity` | An append was rejected as an idempotency key reused with a different payload (SPEC §5.1 step 4): `drive()` fails with an integrity error and returns no outcome. |
 
@@ -303,6 +327,7 @@ returned, the vector fails.
 | `advance_s` | number | Advance the clock by this many seconds before the call. |
 | `deadline_after_s` | number | Set the invocation deadline to now plus this many seconds. |
 | `clear_deadline` | `true` | Remove the deadline. |
+| `request_cancel` | run id | Set that run's cancel flag before the call (SPEC §3.1). |
 | `pre_lease` | `true` | Another party holds the session lease for the duration of the call (the call must return `session.busy`). |
 | `set_system_prompt` | string | Change the configured system prompt (affects only sessions created later; an existing session keeps its frozen prompt). |
 | `stop_compacting` | `true` | Remove the compaction policy. |
@@ -343,11 +368,12 @@ memory survives. The lease is released or expired by the time the next step runs
 | `user.message` | `text`, optional `message_id`, `attachments` (list of artifact refs) | `UserMessage` from the default principal |
 | `approval.decision` | `call_id`, `approved` (default `true`), `approver_scopes`, `approver_tenant`, optional `reason` | `ApprovalDecision` with the approver of section 5 |
 | `resume.delay` | `wake_id` | `ResumeDelay(wake_id)` |
-| `cancel` | optional `reason` | `Cancel` from the default principal |
+| `cancel` | optional `reason`, `run_id` | `Cancel` from the default principal |
 
 ### 8.5 Placeholders and `env`
 
-Any string value in `input`, `expect_outcome` and `expect_record_fields` that starts with `$` is
+Any string value in `input`, `expect_outcome`, `expect_record_fields` and `expect_stream_fields`
+that starts with `$` is
 replaced by `env[<rest of string>]` before use. `env` is read as it stood at the start of the step
 and updated after the step's assertions: whenever the call returned `TurnParked`, set
 `park.wake_id` to its `wake_id`, `park.call_id` to its `call_id` (empty string when none), and
@@ -358,7 +384,8 @@ vector.
 
 "The slice" is the records (or stream events) appended since the snapshot of step 4. Types are
 the `type` strings of the wire records and events (SPEC §2; the schema lists them). Unless stated,
-a list is compared whole and in order.
+a list is compared whole and in order. A run's `user.message` also puts `turn.started` on the
+stream (SPEC §2.6), so it appears in every `expect_stream` that covers one.
 
 | Key | Semantics |
 |---|---|
@@ -380,11 +407,12 @@ a list is compared whole and in order.
 | `expect_sanitized` | Exact list of the types of the records in the whole journal that carry `sanitized: true`, in order. |
 | `expect_projection` | Exact list of wire messages: the SPEC §5.9 projection of the whole session journal with no system message, each message as JSON with null members omitted (`role`, `content`, `tool_calls`, `tool_call_id`; a tool call is `{id, type: "function", function: {name, arguments}}`). Objects compare by member, not by order. `arguments` and `content` are texts compared exactly. The vectors that use it contain no compaction record. |
 | `expect_record_fields` | List of checks `{type, index?, fields}`. Take the records of that `type` in the whole session journal in order; `index` (default 0, negative counts from the end) selects one, and it must exist. `fields` maps a path to an expected value. The record is the full JSON form of the record (every field, null ones included). A path is dot-separated members; a numeric segment indexes an array (`approver.scopes.0`, `diff.added_tools`). A path that does not exist reads as `null`. Values compare as JSON equality (array order matters, object members do not). Containment: other fields are not checked. String values may be placeholders (section 8.5). |
+| `expect_stream_fields` | Like `expect_record_fields`, over the client stream events of the session: `index` counts events of that `type` in the whole session stream. |
 | `expect_final_record_types` | Vector-level. See section 4. |
 
 Exact-versus-containment summary: `expect_records`, `expect_stream`, `expect_step_keys`,
 `expect_execute_statuses`, `expect_execute_contents`, `expect_sanitized` and `expect_projection`
-compare whole lists. `expect_outcome`, `expect_record_fields`, `expect_execute_content_fields`,
+compare whole lists. `expect_outcome`, `expect_record_fields`, `expect_stream_fields`, `expect_execute_content_fields`,
 `expect_records_contain`, `expect_stream_contain` and `expect_no_records` check only what they
 name.
 
@@ -438,3 +466,31 @@ prompt all stay in the journal; SPEC §5.12). Vectors avoid these words in their
 
 Backend-level checks (leases, compare-and-swap, idempotency, outbox, fork) are not drive
 scenarios. They live in `journal.json` and are documented in `journal.md`.
+
+## 13. Host liveness (`host.json`)
+
+This suite tests a host, not the core alone (SPEC §3.6). The runner puts the **host under test**
+(its entry point, its delivery and its timers) around the fixture of section 5. Everything after the
+first message must come from the host; the only other client input is the cancel a vector asks for.
+
+The file has `v`, `description` and `vectors[]`. Vector keys:
+
+| Key | Meaning |
+|---|---|
+| `name`, `description` | Identifier and prose. |
+| `tools` | As in section 7, with `name`, `replay`, `approval`, `required_scope` and `behaviour` only. |
+| `model` | The model script of section 6.1. |
+| `approval_ttl_s` | As in section 4. Default `3600`. |
+| `crash_after_record` | As in section 8.3: the worker dies once, right after committing the first append that holds a record of this type. What the host stored durably survives. |
+| `cancel_after_s` | This many seconds after the start the client asks the host to cancel `run-1`. |
+| `expect_stream_end` | Partial event objects that match the last events of the whole client stream, in order. |
+| `expect_tool_calls` | Tool name → number of handler calls, compared exactly. |
+
+Algorithm:
+
+1. At `2026-12-23T00:00:00Z` deliver one `user.message` with text `go` to session `conf-session`.
+   Each invocation has 300 seconds. A client request is delivered once, even if the worker dies.
+2. Take the next due timer or client cancel in time order, advance the clock to it and deliver it. A
+   timer delivery that fails or crashes is delivered again, at most 3 attempts in all.
+3. Stop when nothing is left. More than 20 deliveries fail the vector.
+4. Check that the stream holds exactly one `turn.done`, then the two `expect_*` keys.

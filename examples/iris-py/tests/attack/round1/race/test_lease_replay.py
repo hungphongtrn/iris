@@ -157,7 +157,7 @@ def test_stale_worker_redispatches_unsafe_tool(
         clock,
         artifacts,
     )
-    message = UserMessage(principal=PRINCIPAL, text="go")
+    message = UserMessage(principal=PRINCIPAL, text="go", message_id="m1")
     results: dict[str, Outcome] = {}
 
     def run_a() -> None:
@@ -210,7 +210,7 @@ def test_stale_worker_after_clock_advance_returns_busy(
         clock,
         artifacts,
     )
-    message = UserMessage(principal=PRINCIPAL, text="go")
+    message = UserMessage(principal=PRINCIPAL, text="go", message_id="m1")
     results: dict[str, object] = {}
 
     def run_a() -> None:

@@ -6,7 +6,7 @@ spec wins and this file is the one to fix.
 
 ## Changing the spec
 
-- The spec is frozen at `v0.2.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
+- The spec is frozen at `v0.3.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
   vectors) needs a real failure trace (journal records from an actual agent) or a script that
   reproduces the failure against the reference, attached to a new entry in this file, and a
   conformance vector that pins the fix. A hypothetical scenario is not enough.
@@ -77,6 +77,142 @@ decision; 0.1.0 had no production deployments.
 - **Tenants (§5.7).** An approver must belong to the open run's tenant unless the deployment
   opts in to cross-tenant approval.
 
+## 0.3.0
+
+The findings come from a port of iris to another host. Each behaviour change was reproduced against
+v0.2.0 with the in-memory adapters. A per-session message queue was considered and rejected for the
+core: which messages wait, merge, replace one another or expire is the host's policy, and the
+outbox cannot be written without the lease, so the core could not even announce a queued message.
+A busy session stays `session.busy`.
+
+### Interrupt
+
+- **Changed.** Lease-free `request_cancel` / `cancel_requested` on the `Journal` (one flag per run);
+  `Cancel.run_id`; a live driver polls the flag. A cancelled or superseded run's unanswered calls get
+  an `execute.result` listing `completed_calls` and `unconfirmed` (SPEC §3.1, §5.2, §5.3).
+- **Why.** A user could not stop a running turn, and the model was not told what had already run.
+- **Reproduction.** Deliver `cancel` while a slow tool runs: `session.busy` (`lease_held`). The
+  script's next call still starts and no `cancel.requested` is journaled. The slow tool's result is
+  journaled but the model is told only `{"status":"unconfirmed",...}` or `{"status":"interrupted"}`.
+- **Vectors.** `flag_during_a_tool_call_stops_before_the_next_call`,
+  `flag_before_an_approval_requiring_call_asks_no_approval`, `flag_of_another_run_is_ignored`,
+  `cancel_naming_another_run_is_a_noop`, `flag_on_a_crashed_run_ends_it_on_redelivery`,
+  `cancel_while_parked_keeps_completed_calls`, `supersede_while_parked_keeps_completed_calls`,
+  `cancel_after_a_crash_lists_completed_and_unconfirmed_calls`,
+  `large_completed_result_on_cancel_spills_and_keeps_status_and_calls`,
+  `flag_during_a_generation_records_interrupted_text`,
+  `flag_with_no_text_yet_records_no_assistant_message`,
+  `crash_mid_generation_records_no_interrupted_text_even_when_flagged`,
+  `fork_ignores_a_flag_for_the_inherited_run`, `flag_ends_a_run_behind_a_compaction_anchor`;
+  `journal.json`:
+  `request-cancel-while-leased-changes-nothing-else`, `request-cancel-is-per-run-and-idempotent`,
+  `request-cancel-of-unknown-session-is-ignored`, `fork-does-not-inherit-the-cancel-flag`.
+
+### Host liveness
+
+- **Changed.** The host guarantees progress for every accepted run and every park, approvals
+  included, without further client input; hosts give every message a `message_id` (SPEC §3.6). The
+  rule that no sweep for unwoken parks is required is gone.
+- **Why.** Nothing moved a session whose client had gone.
+- **Reproduction.** An hour past a 60 s approval expiry the run is still parked. An hour after a
+  worker crash the last record is `llm.request` and the turn is open.
+- **Vectors.** `host.json`.
+
+### Early lease takeover (wording only)
+
+- **Changed.** A journal may grant a lease before the previous TTL has passed when the holder can
+  no longer append (SPEC §3.1).
+- **Why.** A host that knows the old worker is gone should not stay busy until the TTL ends.
+- **Reproduction.** After a worker is killed, a redelivery 0 s or 299 s later is `session.busy`; one
+  301 s later is `turn.done`.
+- **Vectors.** None.
+
+### Live text
+
+- **Changed.** `ModelClient.complete` takes `on_text` and `cancelled`; each piece is committed as a
+  `text.delta`; lost generations get `generation.aborted`; an interrupted reply is journaled and
+  projected (SPEC §3.4, §5.3, §5.12).
+- **Why.** Users saw nothing during a model call, and could not stop one and keep what they had read.
+- **Reproduction.** Nine seconds into a model call the client has 0 events, then one `text.delta` of
+  812 characters. After a crash in the model call and a redelivery the stream is `text.delta`,
+  `turn.done` with no `generation.aborted`. A partial answer the user read is not in the next
+  request.
+- **Vectors.** `several_pieces_give_several_text_deltas_that_join_to_the_answer`,
+  `surrogate_pair_split_across_pieces_is_joined`,
+  `reply_text_that_does_not_match_the_pieces_is_retried`,
+  `error_after_pieces_aborts_the_generation_and_retries`,
+  `crash_mid_generation_emits_generation_aborted`,
+  `superseding_a_crashed_generation_aborts_it_in_the_same_append`.
+
+### Bounded step (wording only)
+
+- **Changed.** "Synchronous" became "one bounded step", single-flight per session; blocking or async
+  code is not fixed (SPEC §5).
+- **Why.** The old word ruled out hosts that have only asynchronous I/O.
+- **Reproduction.** Not reproducible by running: on such a host a synchronous `drive()` cannot call
+  a model or a tool.
+- **Vectors.** None.
+
+### Large values
+
+- **Changed.** Snapshots and tool results above `inline_limit_bytes` go to the `ArtifactStore`
+  (`tool.parked.state_artifact`, `step.completed.result_artifact`); `max_snapshot_bytes` fails the
+  run with `snapshot_too_large` (SPEC §5.10).
+- **Why.** One record could be too large for the journal's store.
+- **Reproduction.** A script holding about 8 MB in a variable parks with a 10,673,644-byte
+  `state_blob` in one record. A store with a row limit refuses the append and the park is lost.
+- **Vectors.** `snapshot_past_the_inline_limit_spills_and_resumes`, `snapshot_too_large_fails_the_turn`,
+  `large_tool_result_spills_and_the_script_sees_it_in_full`.
+
+### Computer files (wording only)
+
+- **Changed.** iris does not manage the life of a sandbox or a computer; files a finished command
+  wrote must be durable (SPEC §1).
+- **Why.** The old non-goal did not say what a tool backed by a machine must keep.
+- **Reproduction.** A file tool acknowledged a write; its machine was removed right after the turn
+  and the files were lost.
+- **Vectors.** None.
+
+### `turn.started`
+
+- **Changed.** A stream event with the run id, message id, text and attachments of the message that
+  starts a run (SPEC §2.6).
+- **Why.** Clients could not show the user's message from the stream, or learn the `run_id` to
+  cancel.
+- **Reproduction.** The client events of a whole turn are `text.delta`, `turn.done`; none carries
+  the user's message or its id.
+- **Vectors.** `turn_started_carries_the_sanitized_message_once`.
+
+### Fork storage (wording only)
+
+- **Changed.** A fork reads the source's records below `at_offset`; whether rows are shared or
+  copied is not fixed (SPEC §3.1).
+- **Why.** Sharing rows by pointer is not possible in every store.
+- **Reproduction.** With one private store per session rows cannot be shared by pointer. Copying
+  1000 small records took about 45 ms and met every isolation rule.
+- **Vectors.** None new; the fork vectors of `journal.json` apply.
+
+### Breaking changes in 0.3.0
+
+The wire `v` stays 1 (SPEC §6).
+
+- **`Journal` port:** `request_cancel` and `cancel_requested` are required.
+- **`ModelClient` port:** `complete` takes `on_text` and `cancelled`; the request has
+  `stream: true`; `model.text_delta` events are ignored; a streamed reply's `raw_response` holds no
+  chunks.
+- **Sandbox port:** `AbortPassError` has new reasons, `cancelled` and `artifact_failed`.
+- **Wire shape:** `step.completed.result_artifact` (with `result` null), `tool.parked.state_artifact`
+  (with `state_blob` empty), `assistant.message.interrupted`, `cancel.run_id`.
+- **Client stream:** new `turn.started`; many `text.delta` per generation, during the model call;
+  clients must discard the text of a generation named by `generation.aborted`.
+- **Journaled and projected content:** cancel and supersede write `execute.result` records with
+  `completed_calls`; an interrupted reply is projected with a cue.
+- **Outcomes:** new failure code `snapshot_too_large`.
+- **Host obligations:** liveness including approval expiry and dead workers; a `message_id` on every
+  message; single-flight `drive()`; durable files after a finished command; artifacts kept as long
+  as the journal.
+- **Deployment:** 0.2 and 0.3 workers must not share sessions; 0.3 reads 0.2 journals.
+
 ## Road to 1.0
 
 The spec is not reopened by review. Between releases a change needs a real trace or a
@@ -85,9 +221,7 @@ Anything else goes to "Deferred" below and does not block a release.
 
 1.0 ships when all of these hold:
 
-1. **Large values leave the record.** `step.completed.result` and `tool.parked.state_blob` spill
-   to the `ArtifactStore` above a size limit. This changes the record shape, so it must land
-   before 1.0.
+1. **Large values leave the record.** Done in 0.3.0 (SPEC §5.10).
 2. **Every deferred item is decided**, where "not in 1.0" is a decision.
 3. **A second implementation** in another language passes every suite in `spec/conformance/`.
 4. **Real traffic.** A few weeks of real agent traffic produce no new P0.
@@ -96,21 +230,21 @@ After 1.0, changes follow §6: additive ones in 1.x, breaking ones in a new majo
 
 ### Deferred
 
-- **Token streaming.** This version streams nothing during a model call (§5.12).
+- **Results after a failed run.** A run ending in `turn.failed` still gets a synthesized tool result
+  in projection, without its completed calls.
+- **Other large record fields**, such as `tool.parked.stdout` and `llm.response`, are not spilled.
 - **Closing superseded runs.** A run replaced by a new message gets no terminal record.
 - **Merging consecutive user messages** in projection rather than in the model client (§5.9).
 - **Integer range.** Canonical JSON keeps integers exact at any size; capping at 64 bits is open.
 - **Integrity-error wakes.** The Lambda reference neither redelivers nor dead-letters a wake that
   hits `journal_integrity`; it only logs it. Dead-lettering it would keep the wake for redrive.
-- **Fork vs. cancel.** A fork writes explicit `execute.result` records for unanswered calls,
-  while cancel and supersede synthesize them in projection. Both are deterministic and
-  wire-valid; this stays unless a trace shows a problem.
+
 ## Core design
 
 - **No workflow engine.** iris keeps its own append-only journal in the host's database. A
   durable-execution engine (Temporal, DBOS and similar) would add a server or a runtime that has
-  to own the process, which a serverless host cannot give it. `drive()` is a pure step: it never
-  sleeps, never owns a timer and never imports database, HTTP or SDK code.
+  to own the process, which a serverless host cannot give it. `drive()` is one bounded step: it
+  never owns a timer and never imports database, HTTP or SDK code.
 - **Waiting is data.** An approval, a delayed retry and a deadline are all parks written to the
   journal. The compute is released, and the host arms a wake-up that calls `drive()` again.
 - **One `execute` tool.** The model gets a single static CodeMode tool and calls real tools from
@@ -118,7 +252,8 @@ After 1.0, changes follow §6: additive ones in 1.x, breaking ones in a new majo
 - **One writer per session.** Each session has a fenced lease, and every append is a
   compare-and-swap on the journal offset. Client stream events are written in the same append
   (transactional outbox), so the stream can never show something the journal does not have.
-  A busy session is a retryable answer; there is no per-session queue.
+  A busy session is a retryable answer; there is no per-session queue. The one write beside the
+  lease holder is the cancel flag, which is not part of the journal.
 - **Canonical JSON** (an RFC 8785 profile) is used for every hash, so step keys and argument
   hashes match across language implementations.
 
@@ -149,9 +284,11 @@ After 1.0, changes follow §6: additive ones in 1.x, breaking ones in a new majo
   cancel are normal at-least-once noise and return `NoOp`. `InputRejected` is only for a real
   refusal, such as an approver without the required scope: nothing is appended and the
   park stays open.
-- **Wake liveness.** The host keeps a wake armed for every delay and deadline park. Arming the
-  same `wake_id` again must be harmless, and a host must not count an existing timer as armed if
-  that timer may already have fired.
+- **Liveness is the host's.** It drives every accepted run and every park, approvals included, to
+  progress without the client. Arming the same `wake_id` again must be harmless, and a host must not
+  count an existing timer as armed if that timer may already have fired.
+- **Interrupting** is a flag plus a `Cancel` input: the flag stops a live driver, the input ends a
+  parked or dead run, and both name one run.
 - **Bounded waits.** Every loop has a per-run counter that survives compaction:
   `max_wakeups` for delay parks and `max_deadline_continuations` for deadline pauses without
   progress.
@@ -185,7 +322,7 @@ After 1.0, changes follow §6: additive ones in 1.x, breaking ones in a new majo
 - Turn and cost budgets gate model calls; execution limits belong to the sandbox. The cost limit
   is checked before each model call (`cost >= max_cost_usd`), so a run may overshoot by at most
   one call.
-- A fork starts with no active parks. An inherited open run is closed on the fork's first input
+- A fork starts with no active parks. An inherited open run is closed on the fork's first user message
   with `turn.failed` (`fork_closed_inherited_run`), and inherited in-flight calls are answered
   `forked_in_flight`. A crashed session cannot be replayed on a fork by redelivering its
   `message_id`.
@@ -196,6 +333,11 @@ Accepted on purpose; each is fixed only if a real trace shows it.
 
 - **Compaction inside `drive()` holds the lease** while the summarizer runs, so with a model
   summarizer the session is busy for that call. External compactors summarize off-lease (§5.8).
+- **An interrupt waits for a tool call under way.** The call completes and is journaled first.
+- **The cost of an interrupted model call is not recorded.** The call ends before its usage is known;
+  the run is over, so no budget check depends on it.
+- **One stream row per piece.** Live text adds an append and an outbox row for each piece a client
+  hands over; a client may join pieces.
 - **Hot sessions.** One writer per session and no queue: a session does at most one turn at a
   time, and contending callers retry with backoff.
 - **Unreadable snapshots fail the pass.** A sandbox that cannot decode a `state_blob` may
@@ -214,7 +356,7 @@ Each removal is a spec change and follows the rule above.
 
 | # | Axiom |
 |---|---|
-| A1 | **One writer.** Each session has one fenced lease; every append is atomic, checks token and offset, and carries its own stream events. |
+| A1 | **One writer.** Each session has one fenced lease; every append is atomic, checks token and offset, and carries its own stream events. The cancel flag is not part of the journal. |
 | A2 | **Intent first.** Every side effect is journaled before dispatch; an interrupted unsafe effect becomes `unconfirmed`, is never retried, and stays visible to the model even if its run is abandoned. |
 | A3 | **One wait, one key.** Each park has a unique `wake_id` (approval: also `call_id`), and only that key, or an explicit supersede or cancel, ends it. No timers in the core. |
 | A4 | **At least once.** An input is applied once; redelivering the input that was driving a crashed run resumes it; anything else is a `NoOp`. |
@@ -234,8 +376,8 @@ separate `run.counters` record is removed.
 | 2 | A duplicate message resumes a deadline pause | a duplicate id on any park returns `NoOp` with the park, and the host re-arms the wake | the only input that ends a wait without its key (restores A3), a second `wake.consumed` path | medium-low; recovery waits for the scheduled wake (about a minute) |
 | 3 | Legacy tolerance | tool-call and pass ids are unique by construction; anything else is an invalid journal | `pass_id`-missing fallbacks, repeated-id pairing in projection | low |
 | 4 | Undecided-park re-fencing | `tool.parked` and `turn.parked` are one atomic append, so an undecided park without its fence is a corrupt journal (keep a fail-closed check) | the re-announce path | low |
-| 5 | Cancel check inside the loop | `Cancel` is one atomic append including `turn.done`; the lease already stops it racing a drive | the half-cancelled state | low |
-| — | Snapshot resume | always replay from line 1 with cached steps, as delay, deadline and crash recovery already do | `state_blob`, `supports_snapshot`, stdout carry-over, a second cursor rule | high: drops a feature and requires deterministic scripts |
+| 5 | Cancel check inside the loop | `Cancel` is one atomic append including `turn.done`; the lease already stops it racing a drive | the half-cancelled state (the cancel flag check stays) | low |
+| — | Snapshot resume | always replay from line 1 with cached steps, as delay, deadline and crash recovery already do | `state_blob`, `state_artifact`, `supports_snapshot`, stdout carry-over, a second cursor rule | high: drops a feature and requires deterministic scripts |
 
 Checked and kept: repeated-wake recovery and redelivered-decision recovery (real A4 cases; they
 could share one "the key that last advanced the run resumes it" anchor field), the 2 s early-wake

@@ -12,9 +12,14 @@ Wire behavior:
   - streaming SSE is aggregated into a `ChatResponse`, with `ModelTextDelta`
     events (and `ModelGenerationAborted` on mid-stream EOF/errors) returned in
     `ModelResult.events` or `ModelCallError.events`;
+  - a provider that ignores `stream: true` and answers `application/json` is read as a
+    non-streamed reply;
   - HTTP 429/5xx retries use injectable exponential backoff `sleep`;
   - with a `deadline_at`, the whole call (every attempt, every read and every backoff
-    sleep) ends before it: a retry that cannot finish in time is not started.
+    sleep) ends before it: a retry that cannot finish in time is not started;
+  - `on_text` receives a streamed reply's text as it arrives (the first piece at once,
+    later ones joined), and `cancelled` is asked while the call waits; the connection is
+    read on a worker thread (`exchange.py`), and hooks run on the calling thread only.
 """
 
 from __future__ import annotations
@@ -22,25 +27,27 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 import httpx
 from pydantic import ValidationError
 
+from iris.adapters.openrouter.exchange import Exchange
+from iris.adapters.openrouter.stream import (
+    StreamAccumulator,
+    _stream_error_message,
+    _stream_error_retryable,
+    is_retryable_status,
+    parse_usage,
+)
 from iris.core.errors import ModelCallError
 from iris.core.protocols import ModelResult
 from iris.core.types import (
-    ChatMessage,
     ChatRequest,
     ChatResponse,
-    Choice,
-    FunctionCall,
-    ModelGenerationAborted,
     ModelTextDelta,
-    ToolCall,
-    Usage,
 )
 
 if TYPE_CHECKING:
@@ -55,18 +62,10 @@ DEFAULT_TITLE = "iris"
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_BASE_DELAY_S = 0.5
 MAX_RETRY_DELAY_S = 60.0
+DEFAULT_COMMIT_INTERVAL_S = 0.2
+_POLL_S = 0.1
+_CANCEL_POLL_S = 0.5
 _HTTP_CLIENT_ERROR = 400
-_HTTP_TOO_MANY_REQUESTS = 429
-_HTTP_SERVER_ERROR = 500
-_HTTP_SERVER_ERROR_MAX = 600
-
-
-def _is_retryable_status(status_code: int) -> bool:
-    """Return True for HTTP 429 and 5xx responses."""
-    return (
-        status_code == _HTTP_TOO_MANY_REQUESTS
-        or _HTTP_SERVER_ERROR <= status_code < _HTTP_SERVER_ERROR_MAX
-    )
 
 
 def _is_anthropic_model(model: str) -> bool:
@@ -161,83 +160,6 @@ def _http_error_message(status_code: int, raw_response: dict[str, Any]) -> str:
     return f"OpenRouter HTTP {status_code}"
 
 
-def _int_field(value: object, default: int = 0) -> int:
-    """Coerce a usage integer field defensively."""
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return default
-    return default
-
-
-def _float_field(value: object) -> float | None:
-    """Coerce an optional usage cost field to float."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
-
-
-def _parse_usage(raw: object) -> Usage | None:
-    """Parse an OpenRouter usage object including optional cost."""
-    if not isinstance(raw, dict):
-        return None
-    usage_dict = cast("dict[str, object]", raw)
-    prompt_tokens = _int_field(usage_dict.get("prompt_tokens"))
-    completion_tokens = _int_field(usage_dict.get("completion_tokens"))
-    total_raw = usage_dict.get("total_tokens")
-    total_tokens = prompt_tokens + completion_tokens if total_raw is None else _int_field(total_raw)
-    cost = _float_field(usage_dict.get("cost"))
-    return Usage(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        cost=cost,
-    )
-
-
-def _stream_error_retryable(error: object) -> bool:
-    """Decide whether an in-stream OpenRouter error is retryable."""
-    if isinstance(error, dict):
-        error_dict = cast("dict[str, object]", error)
-        code = error_dict.get("code")
-        if isinstance(code, int) and not isinstance(code, bool):
-            return _is_retryable_status(code)
-        if isinstance(code, str):
-            try:
-                return _is_retryable_status(int(code))
-            except ValueError:
-                lowered = code.lower()
-                return not lowered.startswith(("invalid", "auth", "permission", "not_found"))
-    return True
-
-
-def _stream_error_message(error: object) -> str:
-    """Extract a message from an in-stream OpenRouter error object."""
-    if isinstance(error, dict):
-        error_dict = cast("dict[str, object]", error)
-        message = error_dict.get("message")
-        if isinstance(message, str) and message:
-            return f"OpenRouter stream error: {message}"
-        code = error_dict.get("code")
-        if code is not None:
-            return f"OpenRouter stream error code {code}"
-    return "OpenRouter stream error"
-
-
 class _Deadline:
     """Wall-clock deadline of one `complete()` call (none means unbounded)."""
 
@@ -290,198 +212,149 @@ def _deadline_error(body: dict[str, Any], events: list[ModelEvent] | None = None
     )
 
 
+class _Hooks:
+    """The caller's `on_text` and `cancelled`, run at their pace on the calling thread."""
+
+    def __init__(
+        self,
+        on_text: Callable[[str], None] | None,
+        cancelled: Callable[[], bool] | None,
+        now: Callable[[], datetime],
+        interval_s: float,
+    ) -> None:
+        """Hold the hooks of one call; either may be absent."""
+        self.on_text = on_text
+        self.cancelled = cancelled
+        self._now = now
+        self._interval_s = interval_s
+        self._handed = 0
+        self._handed_at: datetime | None = None
+        self._asked_at = time.monotonic()
+
+    def hand_over(self, parts: list[str], *, rest: bool = False) -> None:
+        """Give `on_text` the pieces not yet given, when one is due (`rest`: now)."""
+        if self.on_text is None or len(parts) == self._handed:
+            return
+        now = self._now()
+        held_s = None if self._handed_at is None else (now - self._handed_at).total_seconds()
+        if not rest and held_s is not None and held_s < self._interval_s:
+            return
+        piece = "".join(parts[self._handed :])
+        self._handed, self._handed_at = len(parts), now
+        self.on_text(piece)
+        self._asked_at = -_CANCEL_POLL_S
+
+    def cancel_due(self) -> bool:
+        """Ask `cancelled` when a piece was handed over or it has not been asked lately."""
+        if self.cancelled is None or time.monotonic() - self._asked_at < _CANCEL_POLL_S:
+            return False
+        self._asked_at = time.monotonic()
+        return self.cancelled()
+
+
+def _cancelled_error(
+    body: dict[str, Any], events: list[ModelEvent] | None = None
+) -> ModelCallError:
+    """The error for a call its caller cancelled."""
+    return ModelCallError(
+        "OpenRouter call cancelled",
+        raw_request=body,
+        events=[] if events is None else events,
+        retryable=False,
+    )
+
+
 @dataclass(slots=True)
-class _ToolCallParts:
-    """Accumulated streaming tool-call fragments for one choice index."""
+class _Reply:
+    """What one exchange brought back; streamed lines go to the accumulator."""
 
-    call_id: str | None = None
-    name: str | None = None
-    arguments: list[str] = field(default_factory=list)
+    status: int = 0
+    retry_after: str | None = None
+    content: bytes = b""
+    whole: bool = False
+    """A successful reply in one JSON document, whatever was asked for."""
+    failure: BaseException | None = None
 
 
-class _StreamAccumulator:
-    """Aggregate OpenRouter SSE chunks into events and a ChatResponse."""
+def _read(
+    exchange: Exchange,
+    accumulator: StreamAccumulator | None,
+    hooks: _Hooks,
+    deadline: _Deadline,
+    body: dict[str, Any],
+) -> _Reply:
+    """Take an exchange to its end, running the hooks while it lasts and time remains."""
+    reply = _Reply()
+    while True:
+        remaining = deadline.remaining_s()
+        item = exchange.take(_POLL_S if remaining is None else max(0.0, min(_POLL_S, remaining)))
+        kind, value = ("", None) if item is None else item
+        if kind == "head":
+            head = cast("tuple[int, str | None, bool]", value)
+            reply.status, reply.retry_after, reply.whole = head
+        elif kind == "body":
+            reply.content = cast("bytes", value)
+        elif kind == "error":
+            reply.failure = cast("BaseException", value)
+            return reply
+        elif kind == "end":
+            return reply
+        elif kind == "line" and accumulator is not None:
+            accumulator.process_line(cast("str", value))
+            if accumulator.saw_done or accumulator.error_message is not None:
+                return reply
+        # A body is complete, and `end` follows it at once.
+        if kind != "body" and deadline.expired():
+            events = None
+            if accumulator is not None:
+                hooks.hand_over(accumulator.text_parts, rest=True)
+                events = accumulator.events_for_abort("deadline")
+            raise _deadline_error(body, events)
+        _run_hooks(hooks, accumulator, body)
 
-    def __init__(self) -> None:
-        """Initialize empty streaming state."""
-        self.events: list[ModelEvent] = []
-        self.chunks: list[dict[str, object]] = []
-        self.text_parts: list[str] = []
-        self.tool_calls: dict[int, _ToolCallParts] = {}
-        self.response_id: str | None = None
-        self.model: str | None = None
-        self.created: int | None = None
-        self.finish_reason: str | None = None
-        self.usage: Usage | None = None
-        self.saw_done = False
-        self.error_message: str | None = None
-        self.error_payload: object = None
-        self.error_retryable = True
 
-    def process_line(self, raw_line: str) -> None:
-        """Process one SSE line from the upstream response."""
-        line = raw_line.rstrip("\r\n")
-        if not line.startswith("data:"):
-            return
-        payload = line[5:].removeprefix(" ").strip()
-        if not payload:
-            return
-        if payload == "[DONE]":
-            self.saw_done = True
-            return
-        self._handle_payload(payload)
+def _run_hooks(hooks: _Hooks, accumulator: StreamAccumulator | None, body: dict[str, Any]) -> None:
+    """Hand over due text and stop the call if its caller cancelled it."""
+    if accumulator is not None:
+        hooks.hand_over(accumulator.text_parts)
+    if not hooks.cancel_due():
+        return
+    events = None
+    if accumulator is not None:
+        hooks.hand_over(accumulator.text_parts, rest=True)
+        events = accumulator.events_for_abort("cancelled")
+    raise _cancelled_error(body, events)
 
-    def _handle_payload(self, payload: str) -> None:
-        """Parse one SSE data payload as JSON and apply it."""
-        try:
-            parsed = json.loads(payload)
-        except ValueError as exc:
-            self._set_error(f"invalid SSE JSON: {exc}", None, retryable=True)
-            return
-        if not isinstance(parsed, dict):
-            self._set_error("invalid SSE chunk: expected JSON object", parsed, retryable=True)
-            return
-        chunk = cast("dict[str, object]", parsed)
-        if "error" in chunk:
-            error = chunk.get("error")
-            self._set_error(
-                _stream_error_message(error),
-                error,
-                retryable=_stream_error_retryable(error),
-            )
-            return
-        self._apply_chunk(chunk)
 
-    def _set_error(self, message: str, payload: object, *, retryable: bool) -> None:
-        """Record an in-stream error and stop consuming chunks."""
-        self.error_message = message
-        self.error_payload = payload
-        self.error_retryable = retryable
-
-    def _apply_chunk(self, chunk: dict[str, object]) -> None:
-        """Apply one parsed OpenRouter chat.completion.chunk object."""
-        self.chunks.append(chunk)
-        chunk_id = chunk.get("id")
-        if isinstance(chunk_id, str):
-            self.response_id = chunk_id
-        model = chunk.get("model")
-        if isinstance(model, str):
-            self.model = model
-        created = chunk.get("created")
-        if isinstance(created, int) and not isinstance(created, bool):
-            self.created = created
-        usage = _parse_usage(chunk.get("usage"))
-        if usage is not None:
-            self.usage = usage
-        choices = chunk.get("choices")
-        if isinstance(choices, list) and choices:
-            choice = choices[0]
-            if isinstance(choice, dict):
-                self._apply_choice(cast("dict[str, object]", choice))
-
-    def _apply_choice(self, choice: dict[str, object]) -> None:
-        """Apply one choice's delta and finish_reason."""
-        delta = choice.get("delta")
-        if isinstance(delta, dict):
-            self._apply_delta(cast("dict[str, object]", delta))
-        finish_reason = choice.get("finish_reason")
-        if isinstance(finish_reason, str):
-            self.finish_reason = finish_reason
-
-    def _apply_delta(self, delta: dict[str, object]) -> None:
-        """Apply assistant text/tool-call fragments from a delta object."""
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            self.text_parts.append(content)
-            self.events.append(ModelTextDelta(text=content))
-        raw_calls = delta.get("tool_calls")
-        if isinstance(raw_calls, list):
-            for position, raw_call in enumerate(raw_calls):
-                if isinstance(raw_call, dict):
-                    self._apply_tool_call(position, cast("dict[str, object]", raw_call))
-
-    def _apply_tool_call(self, position: int, call: dict[str, object]) -> None:
-        """Merge one tool_call delta fragment by its index."""
-        index_raw = call.get("index")
-        index = (
-            index_raw
-            if isinstance(index_raw, int) and not isinstance(index_raw, bool)
-            else position
-        )
-        parts = self.tool_calls.setdefault(index, _ToolCallParts())
-        call_id = call.get("id")
-        if isinstance(call_id, str) and call_id:
-            parts.call_id = call_id
-        function = call.get("function")
-        if isinstance(function, dict):
-            function_dict = cast("dict[str, object]", function)
-            name = function_dict.get("name")
-            if isinstance(name, str) and name:
-                parts.name = name
-            arguments = function_dict.get("arguments")
-            if isinstance(arguments, str):
-                parts.arguments.append(arguments)
-
-    def text(self) -> str:
-        """Return accumulated assistant text."""
-        return "".join(self.text_parts)
-
-    def build_tool_calls(self) -> list[ToolCall]:
-        """Return assembled tool calls sorted by streaming index."""
-        calls: list[ToolCall] = []
-        for index in sorted(self.tool_calls):
-            parts = self.tool_calls[index]
-            calls.append(
-                ToolCall(
-                    id=parts.call_id or f"call_{index}",
-                    function=FunctionCall(
-                        name=parts.name or "",
-                        arguments="".join(parts.arguments),
-                    ),
-                )
-            )
-        return calls
-
-    def build_response(self) -> ChatResponse:
-        """Build the aggregated ChatResponse from streamed chunks."""
-        message = ChatMessage(
-            role="assistant",
-            content=self.text() or None,
-            tool_calls=self.build_tool_calls() or None,
-        )
-        choices = (
-            [Choice(index=0, message=message, finish_reason=self.finish_reason)]
-            if self.chunks
-            else []
-        )
-        return ChatResponse(
-            id=self.response_id,
-            model=self.model,
-            created=self.created,
-            choices=choices,
-            usage=self.usage,
-        )
-
-    def raw_response(self) -> dict[str, Any]:
-        """Build the raw audit JSON for a streamed response."""
-        raw = self.build_response().model_dump(mode="json", exclude_none=True)
-        if self.chunks:
-            raw["stream_chunks"] = list(self.chunks)
-        return raw
-
-    def error_response(self) -> dict[str, Any]:
-        """Build raw audit JSON for an in-stream error."""
-        return {"error": self.error_payload, "stream_chunks": list(self.chunks)}
-
-    def events_for_abort(self, reason: str) -> list[ModelEvent]:
-        """Return partial events plus a ModelGenerationAborted notice."""
-        return [*self.events, ModelGenerationAborted(reason=reason)]
-
-    def cost_usd(self) -> float | None:
-        """Return the upstream-reported cost in USD when available."""
-        if self.usage is None:
-            return None
-        return self.usage.cost
+def _error_of(
+    reply: _Reply, accumulator: StreamAccumulator | None, body: dict[str, Any]
+) -> ModelCallError | None:
+    """The error an exchange ended in, if any; `retryable` says whether to send it again."""
+    failure = reply.failure
+    if failure is not None:
+        if not isinstance(failure, httpx.TransportError):
+            raise failure
+        if accumulator is not None and 0 < reply.status < _HTTP_CLIENT_ERROR:
+            # Text may have been handed over: the caller decides whether to ask again.
+            msg = f"OpenRouter stream transport error: {failure}"
+            raise ModelCallError(
+                msg,
+                raw_request=body,
+                raw_response=accumulator.raw_response(),
+                events=accumulator.events_for_abort("stream_eof"),
+                retryable=True,
+            ) from failure
+        msg = f"OpenRouter transport error: {failure}"
+        return ModelCallError(msg, raw_request=body, retryable=True)
+    if reply.status < _HTTP_CLIENT_ERROR:
+        return None
+    raw_error = _parse_json_bytes(reply.content, reply.status)
+    return ModelCallError(
+        _http_error_message(reply.status, raw_error),
+        raw_request=body,
+        raw_response=raw_error,
+        retryable=is_retryable_status(reply.status),
+    )
 
 
 class OpenRouterClient:
@@ -500,6 +373,7 @@ class OpenRouterClient:
         sleep: Callable[[float], None] | None = None,
         anthropic_cache: bool = False,
         now: Callable[[], datetime] | None = None,
+        commit_interval_s: float = DEFAULT_COMMIT_INTERVAL_S,
     ) -> None:
         """Create a client over `http`, guarded against accidental real network use."""
         _ensure_safe_transport(http)
@@ -521,6 +395,7 @@ class OpenRouterClient:
         self._retry_base_delay_s = retry_base_delay_s
         self._sleep: Callable[[float], None] = time.sleep if sleep is None else sleep
         self._anthropic_cache = anthropic_cache
+        self._commit_interval_s = commit_interval_s
         self._now: Callable[[], datetime] = (lambda: datetime.now(UTC)) if now is None else now
 
     @property
@@ -556,65 +431,59 @@ class OpenRouterClient:
             delay = max(delay, header_delay)
         return min(delay, MAX_RETRY_DELAY_S)
 
-    def complete(self, request: ChatRequest, deadline_at: datetime | None = None) -> ModelResult:
+    def complete(
+        self,
+        request: ChatRequest,
+        deadline_at: datetime | None = None,
+        on_text: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> ModelResult:
         """Send one chat completion request and return raw wire data plus events.
 
         Args:
             request: Wire-level chat request.
             deadline_at: Aware instant by which the call (retries and backoff included)
                 must be over; a call that cannot finish raises a retryable ModelCallError.
+            on_text: Receives a streamed reply's text, in order, while it arrives. Once it
+                has been called the call is never retried here.
+            cancelled: Asked while the call waits; when true the upstream call is closed
+                and a ModelCallError raised.
         """
         body = self._build_body(request)
         deadline = _Deadline(deadline_at, self._now)
-        if request.stream:
-            return self._complete_streaming(body, deadline)
-        return self._complete_non_streaming(body, deadline)
-
-    def _complete_non_streaming(self, body: dict[str, Any], deadline: _Deadline) -> ModelResult:
-        """Execute a non-streaming chat completion with 429/5xx retries."""
+        hooks = _Hooks(on_text, cancelled, self._now, self._commit_interval_s)
+        headers = self._headers(stream=request.stream is True)
+        if on_text is not None or cancelled is not None or deadline_at is not None:
+            # A connection of its own, so its socket is known and can be shut down.
+            headers["Connection"] = "close"
         payload = _encode_body(body)
-        headers = self._headers(stream=False)
-        attempts = self._max_retries + 1
-        for attempt_index in range(attempts):
+        for attempt_index in range(self._max_retries + 1):
             if deadline.expired():
                 raise _deadline_error(body)
-            try:
-                response = self._http.post(
-                    self.endpoint,
-                    content=payload,
-                    headers=headers,
-                    timeout=deadline.timeout(self._http.timeout),
-                )
-            except httpx.TransportError as exc:
-                if attempt_index < self._max_retries and self._backoff(
-                    deadline, self._retry_delay(attempt_index, None)
-                ):
+            accumulator = StreamAccumulator() if request.stream else None
+            with Exchange(
+                self._http,
+                self.endpoint,
+                content=payload,
+                headers=headers,
+                timeout=deadline.timeout(self._http.timeout),
+                lines=accumulator is not None,
+            ) as exchange:
+                reply = _read(exchange, accumulator, hooks, deadline, body)
+            if reply.whole:
+                accumulator = None
+            if accumulator is not None:
+                hooks.hand_over(accumulator.text_parts, rest=True)
+            error = _error_of(reply, accumulator, body)
+            if error is None:
+                if accumulator is not None:
+                    return self._finish_stream(body, accumulator)
+                return self._parse_non_streaming_success(body, reply.content)
+            if error.retryable and attempt_index < self._max_retries:
+                delay = self._retry_delay(attempt_index, reply.retry_after)
+                if self._backoff(deadline, delay, body, cancelled):
                     continue
-                msg = f"OpenRouter transport error: {exc}"
-                raise ModelCallError(msg, raw_request=body, retryable=True) from exc
-            status_code = response.status_code
-            if _is_retryable_status(status_code):
-                raw_error = _parse_json_bytes(response.content, status_code)
-                delay = self._retry_delay(attempt_index, response.headers.get("retry-after"))
-                if attempt_index < self._max_retries and self._backoff(deadline, delay):
-                    continue
-                msg = _http_error_message(status_code, raw_error)
-                raise ModelCallError(
-                    msg,
-                    raw_request=body,
-                    raw_response=raw_error,
-                    retryable=True,
-                )
-            if status_code >= _HTTP_CLIENT_ERROR:
-                raw_error = _parse_json_bytes(response.content, status_code)
-                msg = _http_error_message(status_code, raw_error)
-                raise ModelCallError(
-                    msg,
-                    raw_request=body,
-                    raw_response=raw_error,
-                    retryable=False,
-                )
-            return self._parse_non_streaming_success(body, response.content)
+            raise error from reply.failure
         msg = "OpenRouter retry loop exhausted unexpectedly"
         raise ModelCallError(msg, raw_request=body, retryable=True)
 
@@ -629,6 +498,14 @@ class OpenRouterClient:
                 raw_response=_parse_json_bytes(content, 200),
                 retryable=False,
             )
+        upstream_error = raw_response.get("error")
+        if upstream_error is not None:
+            raise ModelCallError(
+                _stream_error_message(upstream_error),
+                raw_request=body,
+                raw_response=raw_response,
+                retryable=_stream_error_retryable(upstream_error),
+            )
         try:
             response = ChatResponse.model_validate(raw_response)
         except ValidationError as exc:
@@ -639,7 +516,7 @@ class OpenRouterClient:
                 raw_response=raw_response,
                 retryable=False,
             ) from exc
-        parsed_usage = _parse_usage(raw_response.get("usage"))
+        parsed_usage = parse_usage(raw_response.get("usage"))
         if parsed_usage is not None:
             response = response.model_copy(update={"usage": parsed_usage})
         events: list[ModelEvent] = []
@@ -656,104 +533,27 @@ class OpenRouterClient:
             cost_usd=cost,
         )
 
-    def _backoff(self, deadline: _Deadline, delay_s: float) -> bool:
+    def _backoff(
+        self,
+        deadline: _Deadline,
+        delay_s: float,
+        body: dict[str, Any],
+        cancelled: Callable[[], bool] | None,
+    ) -> bool:
         """Sleep before a retry; False (no sleep) when the deadline would pass first."""
         if not deadline.fits(delay_s):
             return False
-        self._sleep(delay_s)
+        if cancelled is None:
+            self._sleep(delay_s)
+            return True
+        while delay_s > 0:
+            self._sleep(min(delay_s, _CANCEL_POLL_S))
+            delay_s -= _CANCEL_POLL_S
+            if cancelled():
+                raise _cancelled_error(body)
         return True
 
-    def _complete_streaming(self, body: dict[str, Any], deadline: _Deadline) -> ModelResult:
-        """Execute a streaming chat completion, aggregating SSE chunks."""
-        payload = _encode_body(body)
-        headers = self._headers(stream=True)
-        attempts = self._max_retries + 1
-        for attempt_index in range(attempts):
-            if deadline.expired():
-                raise _deadline_error(body)
-            accumulator = _StreamAccumulator()
-            retry_status = False
-            error_status = False
-            raw_error: dict[str, Any] = {}
-            retry_after: str | None = None
-            status_code = 0
-            try:
-                with self._http.stream(
-                    "POST",
-                    self.endpoint,
-                    content=payload,
-                    headers=headers,
-                    timeout=deadline.timeout(self._http.timeout),
-                ) as response:
-                    status_code = response.status_code
-                    retry_header = response.headers.get("retry-after")
-                    retry_after = retry_header if isinstance(retry_header, str) else None
-                    if _is_retryable_status(status_code):
-                        raw_error = _parse_json_bytes(response.read(), status_code)
-                        retry_status = True
-                    elif status_code >= _HTTP_CLIENT_ERROR:
-                        raw_error = _parse_json_bytes(response.read(), status_code)
-                        error_status = True
-                    else:
-                        self._consume_sse(response, accumulator, body, deadline)
-            except httpx.TransportError as exc:
-                if attempt_index < self._max_retries and self._backoff(
-                    deadline, self._retry_delay(attempt_index, retry_after)
-                ):
-                    continue
-                msg = f"OpenRouter transport error: {exc}"
-                raise ModelCallError(msg, raw_request=body, retryable=True) from exc
-            if retry_status:
-                if attempt_index < self._max_retries and self._backoff(
-                    deadline, self._retry_delay(attempt_index, retry_after)
-                ):
-                    continue
-                msg = _http_error_message(status_code, raw_error)
-                raise ModelCallError(
-                    msg,
-                    raw_request=body,
-                    raw_response=raw_error,
-                    retryable=True,
-                )
-            if error_status:
-                msg = _http_error_message(status_code, raw_error)
-                raise ModelCallError(
-                    msg,
-                    raw_request=body,
-                    raw_response=raw_error,
-                    retryable=False,
-                )
-            return self._finish_stream(body, accumulator)
-        msg = "OpenRouter retry loop exhausted unexpectedly"
-        raise ModelCallError(msg, raw_request=body, retryable=True)
-
-    def _consume_sse(
-        self,
-        response: httpx.Response,
-        accumulator: _StreamAccumulator,
-        body: dict[str, Any],
-        deadline: _Deadline,
-    ) -> None:
-        """Read SSE lines from a response into the accumulator."""
-        try:
-            for line in response.iter_lines():
-                accumulator.process_line(line)
-                if accumulator.saw_done or accumulator.error_message is not None:
-                    break
-                if deadline.expired():
-                    raise _deadline_error(body, accumulator.events_for_abort("deadline"))
-        except httpx.TransportError as exc:
-            raw_partial = accumulator.raw_response()
-            msg = f"OpenRouter stream transport error: {exc}"
-            raise ModelCallError(
-                msg,
-                raw_request=body,
-                raw_response=raw_partial,
-                events=accumulator.events_for_abort("stream_eof"),
-                retryable=True,
-            ) from exc
-
-    def _finish_stream(self, body: dict[str, Any], accumulator: _StreamAccumulator) -> ModelResult:
+    def _finish_stream(self, body: dict[str, Any], accumulator: StreamAccumulator) -> ModelResult:
         """Turn an accumulator into success or a mid-stream failure."""
         if accumulator.error_message is not None:
             msg = accumulator.error_message

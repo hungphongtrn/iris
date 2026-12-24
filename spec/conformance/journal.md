@@ -1,7 +1,7 @@
 # Journal conformance vectors
 
 `journal.json` is a language-neutral test suite for the `Journal` contract in
-[SPEC.md](../SPEC.md) §3.1, §5.11–§5.13. A runner executes each vector's steps in order
+[SPEC.md](../SPEC.md) §3.1, §5.11–§5.13, the lease-free cancel flag included. A runner executes each vector's steps in order
 against a fresh journal and checks every step's expected outcome. The Python runner is
 `examples/iris-py/tests/conformance/test_journal_vectors.py`; it runs every vector against
 the in-memory and Postgres journals.
@@ -68,6 +68,8 @@ Every step is a JSON object with an `op` and an `expect`. `expect` is one of:
 | `read_from_latest_compaction` | `session` | same name | `{compaction, records[], tail_offset}`; `compaction` is the anchor record or `null` |
 | `read_stream` | `session`, `offset`, `limit?` (default 100) | `read_stream(session, offset, limit)` | `{events[], next_offset, up_to_date, closed}` |
 | `fork` | `source`, `at_offset`, `new_session` | `fork(source, at_offset, new_session)` | none |
+| `request_cancel` | `session`, `run_id` | `request_cancel(session, run_id)` | none |
+| `cancel_requested` | `session`, `run_id` | `cancel_requested(session, run_id)` | `{requested}` (boolean) |
 | `advance_clock` | `seconds` | none: move the test clock forward | none (no `expect`) |
 
 Result objects use the field names of the SPEC types (`JournalRead`, `AppendResult`,

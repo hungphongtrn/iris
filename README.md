@@ -1,6 +1,6 @@
 # iris
 
-> **Status: beta, spec v0.2.0 (frozen).** The Python reference implementation in
+> **Status: beta, spec v0.3.0 (frozen).** The Python reference implementation in
 > [`examples/iris-py/`](examples/iris-py/) passes every conformance vector. Until 1.0 the spec may
 > still change, but only through the rule in "Changing the spec".
 
@@ -30,6 +30,8 @@ spec/
     vectors.json           drive() scenarios: inputs in, journal records and outcomes out
     schema_cases.json      values every implementation must accept or reject
     canonical.json         canonical JSON (hashing) test vectors
+    journal.json           Journal contract vectors (described in journal.md)
+    host.json              host liveness scenarios
 DECISIONS.md               why the spec is the way it is, known limits, how it may change,
                            and the clean-up plan for the next spec pass
 examples/
@@ -62,7 +64,7 @@ guarantee. The Python implementation's sandbox contract is in
 
 ## Changing the spec
 
-The spec is frozen at `v0.2.0`. Any change to `spec/**` needs a real failure trace (journal
+The spec is frozen at `v0.3.0`. Any change to `spec/**` needs a real failure trace (journal
 records) from an actual agent or a reproduction against the reference, attached to its entry in
 [`DECISIONS.md`](DECISIONS.md) with a conformance vector that pins the fix. "Road to 1.0" in
 [`DECISIONS.md`](DECISIONS.md) lists what 1.0 needs.
@@ -75,4 +77,4 @@ the clean-up plan in [`DECISIONS.md`](DECISIONS.md), before any further port is 
 
 | Directory | Language | Stack | Status |
 |---|---|---|---|
-| [`examples/iris-py/`](examples/iris-py/) | Python 3.12 | Pydantic, Monty sandbox, Postgres, AWS Lambda, OpenRouter | reference, v0.2.0 |
+| [`examples/iris-py/`](examples/iris-py/) | Python 3.12 | Pydantic, Monty sandbox, Postgres, AWS Lambda, OpenRouter | reference, v0.3.0 |

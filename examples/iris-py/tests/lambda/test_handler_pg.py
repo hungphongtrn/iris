@@ -99,6 +99,7 @@ def test_handler_with_pg_deps_runs_full_sap_story(pg_runtime: Runtime, scoped_ds
     assert outcome1["reason"] == "approval"
     call_id = as_str(outcome1["call_id"])
     assert _event_types(first) == [
+        "turn.started",
         "tool.started",
         "tool.completed",
         "tool.parked",
@@ -126,6 +127,7 @@ def test_handler_with_pg_deps_runs_full_sap_story(pg_runtime: Runtime, scoped_ds
         "tool.started",
         "tool.completed",
         "text.delta",
+        "text.delta",
         "turn.done",
     ]
     completed = [event for event in stream_events(second) if event["type"] == "tool.completed"]
@@ -134,7 +136,7 @@ def test_handler_with_pg_deps_runs_full_sap_story(pg_runtime: Runtime, scoped_ds
     deltas = [
         as_str(event["delta"]) for event in stream_events(second) if event["type"] == "text.delta"
     ]
-    assert any(APPROVAL_FINAL_TEXT in delta for delta in deltas)
+    assert APPROVAL_FINAL_TEXT in "".join(deltas)
 
     read = handler(
         {"op": "read_stream", "session_id": session_id, "offset": 0},
@@ -146,7 +148,7 @@ def test_handler_with_pg_deps_runs_full_sap_story(pg_runtime: Runtime, scoped_ds
     assert event_types.count("approval.requested") == 1
     assert event_types.count("turn.parked") == 1
     assert event_types.count("turn.done") == 1
-    assert len(as_list(as_dict(read["stream"])["events"])) == 11
+    assert len(as_list(as_dict(read["stream"])["events"])) == 13
 
     with psycopg.connect(scoped_dsn, autocommit=True) as conn:
         order_row = conn.execute(

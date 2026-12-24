@@ -132,6 +132,7 @@ def test_stream_follows_the_mapping_table(harness: Harness) -> None:
     harness.advance(10)
     assert isinstance(harness.drive("s1", ResumeDelay(wake_id=parked.wake_id)), TurnDone)
     assert harness.stream_types("s1") == [
+        "turn.started",
         "generation.aborted",
         "tool.started",
         "turn.parked",

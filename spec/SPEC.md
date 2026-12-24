@@ -1,6 +1,6 @@
 # iris Specification
 
-Version 0.2.0 (beta). Every record and event in this version carries wire-format version `v: 1`
+Version 0.3.0 (beta). Every record and event in this version carries wire-format version `v: 1`
 (§6).
 
 iris is a tiny, spec-first, serverless-first durable agent core. It consists of:
@@ -12,7 +12,8 @@ iris is a tiny, spec-first, serverless-first durable agent core. It consists of:
    `ModelClient`, `ArtifactStore`, plus seams `ToolRegistry`, `Clock`, `IdGen`,
    `Scheduler`, `Summarizer`.
 3. **One pure state machine**: `drive(session_id, input, deps, budget, deadline_at) -> Outcome`.
-   It is synchronous, never sleeps, never owns timers, and never imports database/HTTP/SDK code.
+   Each call is one bounded step (§5); it never owns timers and never imports database/HTTP/SDK
+   code.
 4. **Canonical JSON** (iris profile of RFC 8785/JCS) for stable hashing across language ports.
 
 This document is normative and technology-neutral. The Python reference implementation lives in
@@ -30,7 +31,7 @@ and `spec/schema.json` (§6; the runner contract is `spec/conformance/README.md`
   threads, `sleep()`, background tasks, or filesystem I/O inside the core.
 - **Timer-free parking.** Waiting (human approval, delayed retry, deadline) is persisted state:
   `drive()` commits a park record and returns immediately with zero compute held. Host adapters
-  arm wakeups and re-invoke `drive()`.
+  arm wakeups and re-invoke `drive()` (§3.6).
 - **Single static tool + frozen prefix.** Every LLM request declares exactly one tool,
   `execute` (CodeMode). The system prompt and tools array are frozen for the lifetime of a
   session, preserving upstream KV-cache prefixes. Tools and skills are discovered dynamically via
@@ -53,8 +54,12 @@ and `spec/schema.json` (§6; the runner contract is `spec/conformance/README.md`
 - Scheduling/cron inside the core (Scheduler is a host port; no timers in `drive()`).
 - Memory/RAG pipelines, vector stores, embeddings.
 - UI presence, multiplayer live steering, presence/typing indicators.
-- Long-lived stateful workspace/container sandboxes. A persistent filesystem must be exposed as a
-  normal tool behind `tools.call` (with `replay: "unsafe"` or verified idempotency keys).
+- Managing the life of a sandbox or a computer. The **sandbox** runs the model's script and keeps
+  nothing between passes except the snapshot (§3.3). A **computer**, a machine with files and
+  commands, is a tool behind `tools.call` (with `replay: "unsafe"` or verified idempotency keys).
+  When such a tool reports that a command finished, the files the command wrote MUST be durable:
+  they survive losing the machine right after.
+- A message queue. A busy session is answered `session.busy`; queueing is the host's.
 - Authentication/authorization providers and secret storage (adapters supply `Principal` and
   credentials; the core only checks `required_scope` on approvals).
 - Sub-500 ms full-duplex voice loops; deterministic workflow engines.
@@ -133,10 +138,10 @@ Other kernel-generated JSON results returned to the script/model:
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `user.message` | `principal, text, attachments: ArtifactRef[], message_id?` | Starts a run; supersedes any active park. `message_id` is an optional caller dedupe key for at-least-once delivery (§5.2). |
+| `user.message` | `principal, text, attachments: ArtifactRef[], message_id?` | Starts a run; supersedes any active park. `message_id` is the caller's dedupe key for at-least-once delivery (§5.2); hosts always set it (§3.6). |
 | `approval.decision` | `call_id, approved, approver, reason?` | Human decision; `approver` checked against the run's tenant and `required_scope` (§5.7). |
-| `resume.delay` | `wake_id` | Host wakeup for a delay/deadline park (also expires approval parks). |
-| `cancel` | `principal?, reason?` | Cooperative cancel for a parked or open run. |
+| `resume.delay` | `wake_id` | Host wakeup for the active park: ends a delay or deadline wait, or expires an approval. |
+| `cancel` | `principal?, reason?, run_id?` | Cooperative cancel for a parked or open run. With `run_id`, only that run (§5.2). |
 
 Inputs carry no audit marks: the core sets `sanitized`/`raw_sha256` on the journaled record (§2.8),
 and a caller-supplied value is an ignored unknown field.
@@ -153,7 +158,8 @@ and a caller-supplied value is an ignored unknown field.
 | `input.rejected` | `code, error, session_id?` | Input refused; nothing appended, session unchanged. `code="forbidden"` (§5.7); an HTTP edge answers 403. |
 
 `TurnParked`: for `approval`, `call_id` is set and `wake_at` equals `expires_at`; for `delay`,
-`wake_at` is when to call `ResumeDelay(wake_id)`; for `deadline`, `wake_at` is `None`.
+`wake_at` is when the delay ends; for `deadline`, `wake_at` is `None`. §3.6 says when the host
+calls `ResumeDelay(wake_id)`.
 
 ### 2.5 Journal records (`JournalRecord` union)
 
@@ -166,12 +172,12 @@ All records also have optional `offset`, `ts` and `run_id`.
 | `runtime.update` | `diff: ManifestDiff, announced_manifest, rendered_text` | Append-only capability delta announced to the model. |
 | `llm.request` | `generation_id, request, turn, attempt, message_count, messages_sha256, audit?` | Written before calling the model. `request` holds the wire request without its messages (model, settings, tool definitions). `message_count` and `messages_sha256` (§4 canonical JSON, SHA-256) describe the full message list sent; `audit` is an `ArtifactRef` to the full request when request auditing is on (§5.3). |
 | `llm.response` | `generation_id, response (raw wire JSON), usage?, cost_usd, model?, finish_reason?, sanitized?, raw_sha256?` | Raw wire audit plus usage/cost. `cost_usd` is finite and never negative: a reported cost is normalised before it is stored (§5.3 B.4). |
-| `assistant.message` | `generation_id?, text, tool_calls[]` | Normalized assistant output. |
+| `assistant.message` | `generation_id?, text, tool_calls[], interrupted: bool = false` | Normalized assistant output. `interrupted` marks the part of a reply that stood when the user interrupted the run (§5.3 Step B). |
 | `step.started` | `step_key, tool, args_hash, attempt, pass_id?` | Intent-first record before tool dispatch. |
-| `step.completed` | `step_key, result?, artifact?, pass_id?, tool?, args_hash?, sanitized?, raw_sha256?` | Tool result JSON, or an ArtifactRef when spilled/returned. `tool` is set only on a call answered with an error without being dispatched (no `step.started`; §5.4): `args_hash` is then the call's hash, or null when its arguments were not a JSON value. |
+| `step.completed` | `step_key, result?, artifact?, result_artifact?, pass_id?, tool?, args_hash?, sanitized?, raw_sha256?` | Tool result JSON; `artifact` when the tool returned a reference; `result_artifact` when the core spilled a large result (§5.10). `tool` is set only on a call answered with an error without being dispatched (no `step.started`; §5.4): `args_hash` is then the call's hash, or null when its arguments were not a JSON value. |
 | `step.pending` | `step_key, tool, wake_at, note?, attempt, pass_id?, sanitized?, raw_sha256?` | Tool returned `Pending`; retried after `wake.consumed`. |
 | `step.unconfirmed` | `step_key, tool, args_hash, unconfirmed, reason?, pass_id?` | Unsafe outcome unknown; fail closed with enriched result. `pass_id` is the tool-call id (`tc{seq}`, §5.9) of the `execute` call that made the step, as on the other `step.*` records and `tool.parked`. |
-| `tool.parked` | `call_id, step_key, tool, args, state_blob (base64 str, "" if none), expires_at?, required_scope?, wake_id, stdout, pass_id?, sanitized?, raw_sha256?` | Approval gate with optional sandbox snapshot. `stdout` is everything the `execute` call printed before the park, across its passes (§5.2). |
+| `tool.parked` | `call_id, step_key, tool, args, state_blob (base64 str, "" if none or spilled), state_artifact?, expires_at?, required_scope?, wake_id, stdout, pass_id?, sanitized?, raw_sha256?` | Approval gate with optional sandbox snapshot, inline or in `state_artifact` (§5.10). `stdout` is everything the `execute` call printed before the park, across its passes (§5.2). |
 | `approval.decided` | `call_id, decision (approved/rejected), decided_at, approver?, reason?, sanitized?, raw_sha256?` | `approver=None` only for system auto-expiry (`reason="expired"`). |
 | `approval.superseded` | `call_id, reason` | Pending approval abandoned by new input/cancel. |
 | `turn.parked` | `reason (approval/delay), wake_id, wake_at?, call_id?` | Park fence record. |
@@ -179,9 +185,9 @@ All records also have optional `offset`, `ts` and `run_id`.
 | `wake.consumed` | `wake_id, reason?` | Accepted delay/deadline wake (or retirement of a wake). |
 | `turn.done` | `stop_reason` | Run terminal record. |
 | `turn.failed` | `error, code?, sanitized?, raw_sha256?` | Run terminal failure record. |
-| `cancel.requested` | `principal?, reason?, sanitized?, raw_sha256?` | Cooperative cancel flag. |
+| `cancel.requested` | `principal?, reason?, sanitized?, raw_sha256?` | The run was cancelled. `principal` and `reason` are null when the cancel flag ended it (§5.3). |
 | `compaction` | `anchor_version, compacted_up_to_offset, summary_messages[], manifest_snapshot, run_counters?, recent_message_ids[], open_run_message_id, open_run_principal, open_run_session_id?, open_run_approval_call_id?, open_run_wake_id?, system_prompt, next_call_seq` | Summary anchor; rows are never deleted. `anchor_version` is `2` (§5.8). `open_run_principal` is the `Principal` of the open run's `user.message`, `null` when there is no open run. `open_run_message_id` is the `message_id` of the `user.message` that started the open run; it is present and `null` when there is no open run or that message had no id. `run_counters` carries the open run's budget counters across the anchor; `recent_message_ids` carries the bounded horizon of accepted `message_id`s so at-least-once dedupe survives compaction. `system_prompt` is the session's frozen prompt and `next_call_seq` the number of the next tool-call id. The three `open_run_*` identifiers are the open run's origin session, latest approval park and latest wake, when it has them. `open_run_approval_call_id` is set only while that park's `execute` call has no `execute.result` (§5.2). |
-| `execute.result` | `tool_call_id, content, status, artifact?, next_step_index?, sanitized?, raw_sha256?` | Exact tool-result string fed back to the model for an execute call. `next_step_index` is the step number after the pass's last `tools.call` (§2), null when no pass ran. |
+| `execute.result` | `tool_call_id, content, status, artifact?, next_step_index?, sanitized?, raw_sha256?` | Exact tool-result string fed back to the model for an execute call, including the calls a cancel or a new message leaves unanswered (§5.2). `next_step_index` is the step number after the pass's last `tools.call` (§2), null when no pass ran. |
 
 ### 2.6 Client stream events (`ClientStreamEvent` union)
 
@@ -190,6 +196,7 @@ results, `Principal`, or tool errors' internals.
 
 | `type` | Fields |
 |---|---|
+| `turn.started` | `run_id, message_id?, text, attachments: ArtifactRef[]` |
 | `text.delta` | `generation_id, delta` |
 | `generation.aborted` | `generation_id, reason?` |
 | `tool.started` | `step_key, tool` |
@@ -199,6 +206,12 @@ results, `Principal`, or tool errors' internals.
 | `turn.done` | `stop_reason` |
 | `turn.parked` | `reason (approval/delay/deadline), wake_id, wake_at?, call_id?` |
 | `turn.failed` | `error, code?` |
+
+`turn.started` announces the `user.message` that starts a run, with its sanitized `text`. It is
+committed in the append that writes that record, after any other events of that append, and is not
+repeated on redelivery. It also tells clients that an earlier open run is over. A message still
+waiting in a host's queue has no event. `generation.aborted` tells clients to discard the text of
+that generation (§5.12).
 
 Stream events carry an optional `offset` assigned by the outbox. Clients resume from
 `StreamPage.next_offset`; `up_to_date=true` means caught up for now, `closed=true` means no future
@@ -219,9 +232,9 @@ must define:
   The sandbox adapter MUST catch it at the host-call boundary (never deliver to script code),
   snapshot if supported, and return `Parked(pending_call, state_blob)`.
 - `AbortPassError(reason, payload?)` — raised to stop a pass immediately: `delay_park`,
-  `unconfirmed`, `replay_diverged`, `lease_lost`, tool-call budget exceeded. Adapters MUST NOT let
-  script code catch it; it should propagate out of `execute()` (or, if impossible, return
-  `Failed(error="abort:<reason>")`).
+  `unconfirmed`, `replay_diverged`, `lease_lost`, `cancelled`, `deadline`, `artifact_failed`,
+  tool-call budget exceeded. Adapters MUST NOT let script code catch it; it should propagate out of
+  `execute()` (or, if impossible, return `Failed(error="abort:<reason>")`).
 
 ### 2.8 Safe text and identifiers
 
@@ -254,7 +267,8 @@ sorts greatest by UTF-16 code units (§4 rule 1) wins and the others are dropped
 the members arrived in. Hashes (`args_hash`,
 `messages_sha256`), dedupe and replay all use the sanitized text. A record holding text the
 rule changed carries `sanitized: true` and `raw_sha256`, an audit digest of the value as
-received; its format is not part of replay. For a model reply the mark is on `llm.response`.
+received; its format is not part of replay. For a model reply the mark is on `llm.response`; an
+interrupted reply (§5.3 Step B) has no `llm.response` and carries no mark.
 
 **Value boundary.** Values from scripts, tools and sandboxes must be JSON values: null,
 boolean, finite number, string, array or object (structured values in their JSON form, §2.10), nested
@@ -327,9 +341,11 @@ Durable append-only log with fenced lease, CAS, idempotency, transactional outbo
 
 - `acquire_lease(session_id, ttl_s, now) -> LeaseToken`: creates the session record if absent;
   returns a token unless another unexpired lease is held (else `LeaseError`). The lease is a
-  field of the session record itself, never a separate lock service or advisory lock. TTL in
-  `drive()` is the seconds from `now` to `deadline_at` (floored at 0) plus `lease_padding_s`, a
-  host setting that defaults to 5 (safety condition: §5.11).
+  field of the session record itself, never a separate lock service or advisory lock. §5.1
+  gives the TTL `drive()` asks for. A journal MAY grant the lease before `ttl_s` of the previous
+  holder has passed when it can guarantee that the holder can no longer append (for example a host
+  that runs one live instance per session, whose earlier instance is gone). That does not stop requests the dead
+  holder already sent: `Unconfirmed` and tool-side deduplication (§5.11 rule 2) still apply.
 - `append(session_id, expected_offset, lease_token, idempotency_key, records, stream_events?) ->
   AppendResult`: in **one transaction**: check lease token matches and is unexpired; check
   idempotency key (same payload returns stored `AppendResult(replayed=true)`; different payload
@@ -339,15 +355,22 @@ Durable append-only log with fenced lease, CAS, idempotency, transactional outbo
 - `release_lease(session_id, lease_token)`: releases only if token is current; stale tokens raise
   `LeaseError` (callers treat release errors as benign).
 - `read(session_id, from_offset=0) -> JournalRead(records, tail_offset)`.
-- `fork(source, at_offset, new_session_id)`: new session inherits source records with
-  `offset < at_offset` by pointer (no row copies); its tail starts at `at_offset`. Raises
-  `ConflictError` if the target exists or `at_offset` is out of range. Inherited compactions
-  remain visible. A fork starts with no active waits: the core closes an inherited open run
-  when the fork accepts its first user message (§5.8).
+- `fork(source, at_offset, new_session_id)`: the new session reads the source's records with
+  `offset < at_offset` unchanged; later appends to either session are invisible to the other. Its
+  tail starts at `at_offset` and its stream at 0. Whether rows are shared or copied is not fixed.
+  Raises `ConflictError` if the target exists or `at_offset` is out of range. Inherited
+  compactions remain visible. Cancel flags are not inherited. A fork starts with no active waits:
+  the core closes an inherited open run when the fork accepts its first user message (§5.8).
 - `read_from_latest_compaction(session_id) -> Rehydration(compaction?, records, tail_offset)`:
   latest `CompactionRecord` with `offset < tail`; `records` are those with
   `offset > compaction.offset` (all records if none). O(tail) rehydration.
 - `read_stream(session_id, offset, limit=100) -> StreamPage`: outbox reader.
+- `request_cancel(session_id, run_id)`: durably sets the cancel flag of that run. One small write:
+  it needs no lease, does not wait for the lease holder, and touches no record, offset, stream or
+  lease. Idempotent. An unknown session or a run that is over: no effect (not an error, creates no
+  session). The flag survives a dead worker and MAY be discarded once the run has ended. It is one
+  flag per run, not a queue: nothing else can be put there.
+- `cancel_requested(session_id, run_id) -> bool`: lease-free read of that flag.
 
 Errors: `ConflictError`, `LeaseError`, `IdempotentReplayError`. These name error kinds; a port
 maps each to its own error type.
@@ -430,26 +453,45 @@ the model sees an unfamiliar conversation.
 
 ### 3.4 `ModelClient`
 
-`complete(request: ChatRequest, deadline_at?) -> ModelResult(raw_request, raw_response, response,
-events, cost_usd?)`. `deadline_at` is the invocation's deadline (absent when it has none); a client
-that honors it ends the whole call, retries and backoff sleeps included, before that instant and
-otherwise fails with a retryable `ModelCallError` instead of starting a call that cannot finish.
-The deadline is not part of the wire request. A client that takes no deadline is called without
-one (the §5.11 condition then rests on its own timeouts). Must send exactly the request's wire form (§2.10: `null` members omitted) as the
-body (transport headers are free), never stream directly to clients, and return text deltas as
-`ModelEvent` (`model.text_delta`) so the loop stamps `generation_id` and commits the stream event atomically.
-This version does not stream tokens: `complete` returns only when the whole reply is available, so
-a client sees no text before the model call has finished and gains no time-to-first-token. `events`
-holds at most one `model.text_delta`, carrying the whole reply text (none when the text is empty,
-for instance a reply of tool calls only). A successful result carries no `model.generation_aborted`;
-the core commits one as `generation.aborted` unchanged if it is given one. Failures raise
-`ModelCallError` carrying any raw payloads and `retryable`; events it carries are discarded.
+`complete(request: ChatRequest, deadline_at?, on_text?, cancelled?) -> ModelResult(raw_request,
+raw_response, response, events, cost_usd?)`. `deadline_at` is the invocation's deadline (absent
+when it has none); a client that honors it ends the whole call, retries and backoff sleeps
+included, before that instant and otherwise fails with a retryable `ModelCallError` instead of
+starting a call that cannot finish. The deadline is not part of the wire request. A client that
+takes no deadline is called without one (the §5.11 condition then rests on its own timeouts). Must
+send exactly the request's wire form (§2.10: `null` members omitted) as the body (transport headers
+are free) and never stream directly to clients. Failures raise `ModelCallError` carrying any raw
+payloads and `retryable`; events it carries are discarded.
+
+**Live text.**
+
+- `on_text(piece)`: the client hands over each piece of reply text, in order, as it is produced.
+  The core commits it at once (§5.3 Step B). A client MAY join received pieces to save commits, but
+  SHOULD NOT hold text longer than about a second. A client that cannot stream hands over nothing;
+  the core then commits the whole text with `llm.response`.
+- `cancelled() -> bool`: true once the run's cancel flag is set. The client MUST ask after each
+  piece and at least about once a second while it waits; when true it closes the upstream call and
+  fails with any `ModelCallError`.
+- An error raised by a hook (for example a lost lease) is not the client's to handle: it closes the
+  upstream call and lets the error through.
+- After handing over text a client MUST NOT retry on its own; it raises a retryable
+  `ModelCallError`.
+- For a streamed reply `raw_response` is the reply assembled from the chunks. Chunks are not
+  stored.
+
+`ModelResult.events`: a `model.text_delta` there is ignored (text comes from `on_text` and the
+reply). A client that reports `model.generation_aborted` with a reply gets it committed as
+`generation.aborted`, after the remaining `text.delta`.
 
 One narrow exception to "exactly the request's wire form": a client whose provider requires
 alternating roles MAY merge adjacent messages of the same role before sending (§5.9 rule 5). It
 joins their `content` in order, separated by one blank line (`"\n\n"`). It merges only `system`,
 `user` and `assistant` messages without `tool_calls`, never a `tool` message. Every hash, including
 `messages_sha256`, is computed on the unmerged request, so merging never changes the journal.
+
+Two more: a client whose provider needs an option to report usage in a streamed reply (so that cost
+is still reported) adds it to the body it sends, and a client that cannot stream sends
+`stream: false`.
 
 ### 3.5 `ToolRegistry`, `ToolHandler`, `ArtifactStore`
 
@@ -465,28 +507,28 @@ joins their `content` in order, separated by one blank line (`"\n\n"`). It merge
 - `Clock.now() -> instant` (UTC).
 - `IdGen.new_id(kind) -> str` with kinds `"session" | "run" | "wake" | "call" | "generation"`.
 - `Scheduler.schedule_wake(session_id, wake_id, wake_at)`: host adapter arms a persistent wakeup
-  when `TurnParked(reason="delay")` is returned. The host MUST likewise arrange a continuation
-  (`ResumeDelay(wake_id)`), as soon as possible, for every `TurnParked(reason="deadline")`.
-  The first of that continuation or a redelivery of the run's message wins; the other is a
-  `NoOp`. Stale wakes are harmless (fenced by wake_id). `IdGen` MUST never repeat a `wake` id.
-- **Wake liveness** (host obligation). The host MUST keep a wake scheduled for every active
-  `delay` or `deadline` park, with bounded retries and dead-lettering. Arming the same
-  `wake_id` again MUST be harmless. A host MUST NOT count an existing timer as armed if that
-  timer may already have fired. Whenever an outcome reports
-  an active `delay` or `deadline` park (`TurnParked`, or a `NoOp` carrying it, §5.2) the
-  host MUST ensure its wake is scheduled. A failure to schedule MUST be reported, and a wake
-  delivery that hits one counts as retryable. Committing a park and scheduling its wake are not atomic: a worker
-  dying in that gap is recovered only by a redelivered message or a repeated wake reaching
-  the session, which re-reports the park. A core or host is not required to sweep for parks
-  with no wake.
-- **Host liveness contract** (an obligation on the host/adapter, not a guarantee of the core
-  state machine). For every delay or deadline continuation the host MUST retry delivery of
-  `ResumeDelay(wake_id)` with backoff while the attempt is busy or retryable: session busy, a
-  transient storage error, a scheduling failure, or a worker that died before returning an
-  outcome. Retrying ends when the turn reaches a terminal state or an external wait (approval
-  or delay park). Retries MUST be bounded and exhausted deliveries dead-lettered, so a poison
-  input cannot retry forever. Repeated delivery is safe because of wake fencing and the
-  recovery rule in §5.2.
+  that delivers `ResumeDelay(wake_id)`. `IdGen` MUST never repeat a `wake` id; stale wakes are
+  harmless (fenced by `wake_id`).
+- **Liveness** (an obligation on the host, not a guarantee of the core state machine). For every
+  accepted run and every active park (`approval`, `delay`, `deadline`) the host MUST guarantee
+  progress without further client input, by durable delivery or redelivery, alarms, or a watchdog.
+  The means is the host's choice.
+  - A run whose invocation died is driven again by redelivering its message, so hosts MUST give
+    every message a `message_id`.
+  - An `approval` park gets a wake at `expires_at`, a `delay` park at `wake_at`, a `deadline` park
+    as soon as possible. For a deadline pause, the first of that wake or a redelivery of the run's
+    message wins; the other is a `NoOp`.
+  - Whenever an outcome reports an active park (`TurnParked`, or a `NoOp` carrying it, §5.2) the
+    host MUST ensure its wake is scheduled. Arming the same `wake_id` again MUST be harmless. A
+    host MUST NOT count an existing timer as armed if that timer may already have fired. A failure
+    to schedule MUST be reported, and a wake delivery that hits one counts as retryable.
+  - Committing a park and scheduling its wake are not atomic. A committed park whose wake was never
+    scheduled (the worker died in that gap) is covered by this obligation too.
+  - A delivery that is busy or retryable (session busy, a transient storage error, a scheduling
+    failure, or a worker that died before returning an outcome) MUST be retried with backoff.
+    Retrying ends when the turn reaches a terminal state or an external wait. Retries MUST be
+    bounded and exhausted deliveries dead-lettered, so a poison input cannot retry forever.
+    Repeated delivery is safe because of wake fencing and the recovery rules in §5.2.
 - `Summarizer.summarize(messages: array of ChatMessage) -> array of ChatMessage`: wire-valid summary
   messages (system/user/assistant only, no tool_calls/tool messages, non-empty content).
 
@@ -545,16 +587,23 @@ must decode with exact integers.
 drive(session_id, input, deps, budget, deadline_at) -> Outcome
 ```
 
-`deps` bundles the ports (`journal, sandbox, registry, model, artifacts, clock, ids, summarizer,
-system_prompt, model_config, approval_ttl_s`). `deadline_at` is an instant in UTC.
-Each invocation is one synchronous step; it never sleeps and never waits for a human.
+`deps` bundles the ports (`journal, sandbox, registry, model, artifacts, clock, ids, summarizer`)
+and the host settings (`system_prompt`, `model_config`, `approval_ttl_s`, `lease_padding_s`,
+`inline_limit_bytes`, `max_snapshot_bytes`). `deadline_at` is an instant in UTC.
+
+Each invocation is one bounded step: it returns when the run has ended or parked, or the input is a
+no-op, busy or rejected. It leaves no work of its own running, never owns timers and never waits
+for a human. Whether its code is blocking or async is not fixed. `drive()` is single-flight per
+session: never two at once and never re-entered, also when written with async/await; only
+`request_cancel` (§3.1) may run beside it.
 
 ### 5.1 Entry, lease and rehydration
 
 1. `now = clock.now()`; `token = journal.acquire_lease(session_id, ttl_s, now)` where
    `ttl_s = max(seconds from now to deadline_at, 0) + lease_padding_s` (`lease_padding_s` is a host
    setting, default 5 seconds; without a `deadline_at` the TTL is 300 seconds). On `LeaseError` return
-   `SessionBusy(reason="lease_held")`.
+   `SessionBusy(reason="lease_held")`. (§3.1 says when a journal may grant a lease early; §5.11
+   gives the safety condition.)
 2. In a `finally`, release the lease (ignore `LeaseError`).
 3. Load `Rehydration = journal.read_from_latest_compaction(session_id)`; derive session state
    from `compaction` (if any: `announced_manifest = compaction.manifest_snapshot`, baseline
@@ -584,7 +633,9 @@ Each invocation is one synchronous step; it never sleeps and never waits for a h
 5. Append calls use deterministic `idempotency_key` values derived from
    **session/offset/lease token/action**, so retries of an ambiguous commit dedupe while a
    stale worker whose lease was fenced can never have its append deduped against the new
-   worker's commit. A fenced replay of a `step.started` append aborts the pass as
+   worker's commit. A live-text append (§5.3 Step B) has the action
+   `text.delta:{generation_id}:{chunk_seq}`: stream-only appends do not move the offset, so the
+   action must differ. A fenced replay of a `step.started` append aborts the pass as
    `SessionBusy(reason="lease_lost")` without dispatching the step.
 
 ### 5.2 Input dispatch
@@ -597,16 +648,46 @@ for `deadline`; the expiry for `approval`). Without an active park all three are
 **Empty session (no records).** A session with a compaction anchor is not empty, even when no
 record follows the anchor. Only `UserMessage` is accepted: in one atomic append write
 `session.created(session_id, manifest=registry.manifest(), system_prompt=deps.system_prompt,
-principal=principal, model=deps.model_config.model, agent_id=...)` and `user.message`, then start
-a new run (`run_id = ids.new_id("run")`). Other inputs return `NoOp(reason="unknown_session")`
+principal=principal, model=deps.model_config.model, agent_id=...)` and `user.message` (stream
+`turn.started`), then start a new run (`run_id = ids.new_id("run")`). Other inputs return `NoOp(reason="unknown_session")`
 with no append.
 
+**Ending an unfinished run.** A run is cancelled (by a `Cancel` input or by its flag, §5.3) or
+superseded (by a new `UserMessage`) in one atomic append that holds, in this order:
+
+1. for a cancel, `cancel.requested`;
+2. the fence of an active park: for `approval`, `approval.superseded(call_id, reason="cancel" or
+   "user_message")`; for `delay` or `deadline`, `wake.consumed(wake_id, reason="cancel" or
+   "superseded")`, so a later `ResumeDelay` is a `NoOp`;
+3. `step.unconfirmed` for every unsafe step left in flight (§1);
+4. one `execute.result` for each unanswered `execute` call of the run's last assistant message, in
+   call order, with `status="error"`, `next_step_index` null and the ended run's `run_id`. Such a
+   call never runs, including one that had not started;
+5. `turn.done(stop_reason="cancelled")`, or for a supersede the new run's `user.message`.
+
+Its stream events are `generation.aborted` when the run's latest `llm.request` has no
+`llm.response` (§5.12), the `tool.completed(status="unconfirmed")` events of item 3, and then
+`turn.done` or `turn.started`.
+
+The content of each such `execute.result` is a pure function of the journal:
+
+```
+{"status": "cancelled" | "superseded",
+ "completed_calls": [{"step_key", "tool", "result"} ...],
+ "unconfirmed": [Unconfirmed ...]}
+```
+
+`completed_calls` lists the call's steps that have `step.completed`, in step order, and is always
+present (possibly empty). `tool` comes from `step.started`, or from `step.completed.tool`. An entry
+has `"artifact": ArtifactRef` instead of `result` when the step has `artifact` or
+`result_artifact`. `unconfirmed` is present only when the call has unconfirmed steps, and lists all
+of them as in §5.3 Step C. The content is capped at `max_output_bytes` and spilled like other
+results (§5.3 Step C); the capped content then keeps at its top level `status`, `unconfirmed`, and
+`completed_calls` reduced to `{step_key, tool}`.
+
 **Existing session, `UserMessage`:**
-- If active park is `approval`: append `approval.superseded(call_id, reason="user_message")`
-  (fences the pending call so it can never execute later).
-- If active park is `delay` or `deadline`: retire the wake (append `wake.consumed(wake_id,
-  reason="superseded")`); stale `ResumeDelay` becomes `NoOp`.
-- Append `user.message` with a fresh `run_id` and start a new run (abandon rule, §1).
+- Append `user.message` with a fresh `run_id` and start a new run. An open or parked run is
+  superseded in that same append (above).
 - At-least-once delivery needs `message_id`: a message without one always starts a new run, even
   if identical to the open run's. Callers needing redelivery safety MUST supply it. When one is
   supplied and a `user.message` with that id was already accepted, append nothing for it. If its
@@ -669,12 +750,17 @@ with no append.
 - Append `approval.decided(call_id, approver=approver, decision="approved" if approved else
   "rejected", decided_at=now, reason=reason)` and resume the parked run's execute pass.
 
-**Existing session, `Cancel`:**
-- If idle (no open run and no active park): `NoOp(reason="idle")`.
-- Else append `cancel.requested(principal, reason)` (abandon rule, §1); if an approval park is
-  active append `approval.superseded(call_id, reason="cancel")`; if delay/deadline park is active
-  append `wake.consumed(wake_id, reason="cancel")`; then append `turn.done(stop_reason="cancelled")`
-  (+ stream `turn.done`), return `TurnDone(stop_reason="cancelled")`.
+**Existing session, `Cancel(principal?, reason?, run_id?)`:**
+- If idle (no open run and no active park), or `run_id` is set and is not the open run:
+  `NoOp(reason="idle")`.
+- Else end the run as cancelled (above), with `cancel.requested(principal, reason)`, and return
+  `TurnDone(stop_reason="cancelled")`.
+
+**Interrupting a running turn.** `drive(Cancel)` is lease-fenced like every input, so it is
+`SessionBusy` while the lease is held. A host calls `journal.request_cancel(s, r)` and then delivers
+`Cancel(run_id=r)`, redelivering while busy as for any busy input. The flag stops a live driver;
+the input ends a run that is parked or whose worker died. Neither can touch a later run. The client
+learns `run_id` from `turn.started` (§2.6).
 
 A wake whose approval park was cleared by a committed decision follows the redelivered
 decision rule above.
@@ -682,8 +768,9 @@ decision rule above.
 **Resuming a parked execute pass.** The loop re-enters the execute pass for the `execute`
 tool call identified by the active park (the assistant message's tool call has no
 `execute.result` yet). It uses:
-- Snapshot: when `sandbox.supports_snapshot` and the `state_blob` of the call's most recent
-  decided park is non-empty, decode base64 into `state_blob` for `session.execute()`. This
+- Snapshot: when `sandbox.supports_snapshot` and the call's most recent decided park has a
+  snapshot (a non-empty `state_blob`, or `state_artifact`), pass its bytes (decoded from base64, or
+  loaded as §5.10 says) as `state_blob` to `session.execute()`. This
   holds for every later pass of that call (after a delay or a crash too). The script continues
   at the parked call, so the bridge takes its cursor from that park's `step_key` (§5.4), and
   the call's earlier stdout (`tool.parked.stdout` of that park, which already holds everything
@@ -702,7 +789,10 @@ A run alternates **LLM turns** and **execute passes**. Before each LLM call and 
 pass (and before each retry dispatch):
 
 - **Cancel check:** if the current run already contains `cancel.requested`, append
-  `turn.done(stop_reason="cancelled")` + stream `turn.done`, return `TurnDone`.
+  `turn.done(stop_reason="cancelled")` + stream `turn.done`, return `TurnDone`. Otherwise, if the
+  run's cancel flag is set (`cancel_requested`, §3.1), end the run as a `Cancel` input does (§5.2),
+  with `cancel.requested(principal=null, reason=null)`, and return
+  `TurnDone(stop_reason="cancelled")`.
 - **Deadline check:** if `now >= deadline_at` and the run's `deadline_pauses` counter is
   already `>= budget.max_deadline_continuations`, do not pause again: append
   `turn.failed(error="deadline_continuations_exceeded", code="deadline_continuations_exceeded")`
@@ -734,6 +824,23 @@ pass (and before each retry dispatch):
     with several `execute` calls allows that many for each. Exceeding it aborts the pass with an
     error execute.result (see 5.6).
 
+**The cancel flag.** `drive()` polls the flag of the open run (not of a run a fork inherited, §5.8):
+in the cancel check above; at the start of every `tools.call` and before every retry dispatch
+(§5.4); before committing an approval or delay park (§5.6, §5.7), so no approval is asked after an
+interrupt; and during a model call through `cancelled()` (Step B). A tool call under way completes
+and its outcome is journaled; nothing further of that run starts. A flag first seen after a pass's
+last call leaves that pass's `execute.result` as it completed; the run ends at the next check. A flag
+that arrives when the final
+answer is already complete changes nothing: that run ends `assistant`.
+
+**Lost generations.** When an invocation resumes, cancels or supersedes a run whose latest
+`llm.request` has no `llm.response`, the worker that made that request may have died after committing
+text. The invocation emits `generation.aborted(generation_id, reason="worker_interrupted")`: when
+resuming, as a stream-only append at the start of the run loop; otherwise in the append that ends or
+supersedes the run. Never for an input answered `noop` or `input.rejected`, and never on a fork for an
+inherited run. It may repeat an abort the dead worker already committed; clients treat a repeat as
+nothing new. The invocation that itself reported the generation's error does not emit it again.
+
 #### Step A — Runtime update (before each LLM call)
 
 Compute `current = registry.manifest()`. Diff against `announced_manifest` by name and canonical
@@ -756,6 +863,7 @@ If the diff is non-empty:
 
 1. Build `ChatRequest` with frozen prefix: system prompt from `session.created.system_prompt`,
    `tools=[execute ToolDef]`, plus projected messages (5.9) including any pending runtime update.
+   The request has `stream: true` and no `stream_options` (§3.4).
 2. `t` is one past the last turn that got a response, or the same turn on a retry. When a
    compaction anchor hides every earlier request, `t` continues after the turns counted in
    `run_counters.attempts`, so step keys are never reused.
@@ -772,21 +880,37 @@ If the diff is non-empty:
    whole wire request is stored in the `ArtifactStore` first and `audit` refers to it; a failed
    store fails the invocation as a failed output spill does (nothing is appended and the model
    is not called).
-4. Call `model.complete(request)`.
-   - On `ModelCallError`: append (records may be empty) the stream-only event `generation.aborted(
-     generation_id, reason=message)`, which marks the attempt as failed. If `error.retryable` and `attempt < restart_limit`, retry
-     this LLM turn (new `generation_id`, attempt+1). Otherwise append `turn.failed(error=message,
-     code="llm_error")` + stream `turn.failed`, return `TurnFailed`. Hence the terminal code
-     depends on how the attempts ended: when attempt number `restart_limit` ends in a
-     `ModelCallError` (non-retryable, or retryable with the limit reached) the code is
-     `llm_error`; when the attempts ended without a recorded error (a crash after `llm.request`)
-     and a redelivery computes `attempt > restart_limit`, the code is `restart_limit_exceeded`.
-   - On success: the model events (§3.4: at most one `model.text_delta`) become `text.delta`
-     stream events stamped with `generation_id`. Append in one atomic commit: `llm.response(
-     generation_id, response=raw_response, usage=response.usage, cost_usd=cost,
-     model=response.model, finish_reason=...)`, `assistant.message(generation_id, text,
-     tool_calls)`, and the stream events. `text` is the reply's `content`, or empty when it has
-     none; other reply fields (such as reasoning) are kept only in the raw `response`.
+4. Call `model.complete(request, deadline_at, on_text, cancelled)` (§3.4).
+   - **Live text.** Each piece given to `on_text` is sanitized (§2.8) and committed at once as one
+     stream-only append with one `text.delta(generation_id, delta)`. `chunk_seq` counts these
+     appends from 0 per generation (§5.1 step 5). A high surrogate at the end of a piece is held back
+     and joined to the next piece. An empty piece commits nothing.
+   - **Interrupted by the user.** If `cancelled()` returned true and the call then failed, the
+     invocation receiving the generation makes ONE append: `cancel.requested(principal=null,
+     reason=null)`; then, if any text was committed, `assistant.message(generation_id,
+     text=<committed text>, tool_calls=[], interrupted=true)`; then `turn.done(cancelled)` + stream
+     `turn.done`. It returns `TurnDone(cancelled)`. There is no `generation.aborted`: the text
+     stands. Only that invocation does this; after a crash the text is discarded even if the flag
+     is set.
+   - On any other `ModelCallError`: append (records may be empty) the stream-only event
+     `generation.aborted(generation_id, reason=message)`, which marks the attempt as failed. If
+     `error.retryable` and `attempt < restart_limit`, retry this LLM turn (new `generation_id`,
+     attempt+1). Otherwise append `turn.failed(error=message, code="llm_error")` + stream
+     `turn.failed`, return `TurnFailed`. Hence the terminal code depends on how the attempts ended:
+     when attempt number `restart_limit` ends in a `ModelCallError` (non-retryable, or retryable
+     with the limit reached) the code is `llm_error`; when the attempts ended without a recorded
+     error (a crash after `llm.request`) and a redelivery computes `attempt > restart_limit`, the
+     code is `restart_limit_exceeded`.
+   - On success: `text` is the reply's `content` (sanitized), or empty when it has none; other reply
+     fields (such as reasoning) are kept only in the raw `response`. The committed text MUST be a
+     prefix of `text`; if not, treat the call as a retryable `ModelCallError("streamed text does
+     not match the reply")`. Append in one atomic commit: `llm.response(generation_id,
+     response=raw_response, usage=response.usage, cost_usd=cost, model=response.model,
+     finish_reason=...)`, `assistant.message(generation_id, text, tool_calls)`, and the stream
+     events, the remaining text (if any) being a last `text.delta`. So the deltas of a generation
+     that has an `llm.response`, concatenated, equal `assistant.message.text`. A call that succeeds
+     although the flag is set is journaled like this; the next cancel check ends the run if there
+     is anything left to do.
      `cost` = `ModelResult.cost_usd` if set else `usage.cost` else `0.0`, then normalised before it
      is stored: NaN or an infinity (either sign) becomes `budget.max_cost_usd`, so the run stops at
      the next budget check; a negative value becomes `0.0`, so it cannot offset real spend. The
@@ -856,6 +980,8 @@ resumed from a snapshot takes `n` from the parked call's `step_key`: the parked 
 and the next call is `n+1`, whatever unknown, invalid or completed calls came before it.
 Those earlier steps count as already visited.
 
+A `tools.call` first checks the cancel flag (§5.3): when set, raise `AbortPassError("cancelled")`.
+
 All host calls are sequential. For `fn_name != "tools.call"`, serve directly from the registry /
 artifact store (pure reads, not journaled). For `fn_name == "tools.call"`:
 
@@ -869,8 +995,9 @@ Look up records for `step_key` in the current run/turn. Every `step.started` of 
 or without a result, MUST match the recomputed tool and `args_hash`; otherwise fail closed
 `replay_diverged` (raise `AbortPassError`) without dispatching. Then act in this order:
 
-1. **Completed** (`step.completed` exists): return the latest cached result, or the `artifact`
-   reference as a JSON object if `artifact` is set.
+1. **Completed** (`step.completed` exists): return the latest cached result (loaded from
+   `result_artifact` if that is set, §5.10), or the `artifact` reference as a JSON object if
+   `artifact` is set.
 2. **Unconfirmed** (`step.unconfirmed` exists): raise `AbortPassError("unconfirmed",
    payload=unconfirmed)` (never re-dispatch).
 3. **Pending** (`step.pending` exists; for an `unsafe` tool, a `step.started` after the latest
@@ -923,8 +1050,9 @@ or without a result, MUST match the recomputed tool and `args_hash`; otherwise f
         attempt=attempt)` + stream `tool.started` **before** calling the handler.
      2. Call `handler(tool_args, ToolContext(principal, correlation_id=step_key,
         session_id=session_id))`.
-     Before every retry dispatch the deadline is checked again (§5.3); past it, the pass
-     pauses and nothing is dispatched.
+     Before every retry dispatch the cancel flag and the deadline are checked again (§5.3); with
+     the flag set, raise `AbortPassError("cancelled")`; past the deadline, the pass pauses.
+     Either way nothing is dispatched.
      3. Interpret the return:
         - `Pending(wake_at, note)`: `wake_at` is normalised to UTC (without a timezone it is
           read as UTC). If it cannot be parsed, journal `step.completed` with
@@ -985,10 +1113,15 @@ and verification reads can trace it.
 
 ### 5.6 Handling `AbortPassError` in the execute loop
 
-- `reason="delay_park"`: allocate `wake_id = ids.new_id("wake")`; append in one commit
+- `reason="cancelled"`: end the run as the cancel check does (§5.3).
+- `reason="delay_park"`: if the cancel flag is set, end the run the same way instead. Else allocate `wake_id = ids.new_id("wake")`; append in one commit
   `turn.parked(reason="delay", wake_id, wake_at)` + stream `turn.parked(reason="delay",
   wake_id, wake_at)`; return `TurnParked(reason="delay", wake_id, wake_at)`. (The
   `step.pending` record was already committed by the bridge.)
+- `reason="deadline"` (a retry was not dispatched because `deadline_at` has passed): run the checks
+  of §5.3. The call stays unanswered and the run pauses.
+- `reason="artifact_failed"` (the `ArtifactStore` failed during a host call, §5.10): fail the
+  invocation and append nothing.
 - `reason="unconfirmed"`: append `execute.result(tool_call_id, content=canonical_json(
   payload), status="unconfirmed")`; continue the run loop so the LLM can verify.
 - `reason="replay_diverged"`: append `execute.result(tool_call_id, content=canonical_json(
@@ -1004,14 +1137,19 @@ and verification reads can trace it.
 ### 5.7 Parking, approval and wake fencing
 
 **Approval park** (`SandboxResult.Parked`):
-1. Determine the pending tool call from `pending_call`: `tool = args["name"]`, `tool_args =
+1. If the cancel flag is set, end the run as the cancel check does (§5.3); nothing is parked.
+   If the snapshot has more than `max_snapshot_bytes` bytes (§5.10), ask no approval and park
+   nothing: append `turn.failed(error="snapshot_too_large", code="snapshot_too_large")` + stream
+   `turn.failed` and return `TurnFailed`. The script never sees this as a tool error.
+   Then determine the pending tool call from `pending_call`: `tool = args["name"]`, `tool_args =
    args["args"]`, validated against `ToolSpec` (missing spec → `AbortPassError("replay_diverged")`).
 2. `call_id = ids.new_id("call")`; `wake_id = ids.new_id("wake")`; `expires_at = now +
    approval_ttl_s` (host config; default 24 h if unset).
 3. `state_blob_b64` = standard base64 (RFC 4648 §4, padded) of `state_blob`, or `""` if there is
-   none.
+   none. If that text exceeds `inline_limit_bytes`, store the raw bytes first (§5.10), set
+   `state_artifact` to the reference and `state_blob_b64` to `""`.
 4. In one atomic append write `tool.parked(call_id, step_key, tool, tool_args, state_blob_b64,
-   expires_at, required_scope, wake_id, stdout)` (`stdout` is the call's stdout so far: what
+   state_artifact, expires_at, required_scope, wake_id, stdout)` (`stdout` is the call's stdout so far: what
    earlier passes printed (§5.2) followed by what this pass printed) and `turn.parked(reason="approval", wake_id,
    wake_at=expires_at, call_id)`, plus stream events `tool.parked`, `approval.requested`
    (with args + required_scope + expires_at) and `turn.parked(reason="approval", wake_id,
@@ -1054,7 +1192,7 @@ before calling `drive()`; the core check does not depend on it.
   between completed turns: there is no active park or pause (approval, delay or deadline), no
   `execute` tool call without its `execute.result`, no final assistant answer without its
   `turn.done`, no `step.started` or `step.pending` without a result, no `llm.request`
-  without its `llm.response`, and no `cancel.requested` in the open run. Every compactor, in
+  without its `llm.response`, and no `cancel.requested`, all judged on the open run. Every compactor, in
   `drive()` or outside it, MUST check this on the records it read and append with `expected_offset` set to that tail (the reference exposes the check
   as `compaction_allowed`). One exception: a drive that compacts right before appending its
   own next `llm.request` supersedes an unanswered earlier request, a crashed or failed
@@ -1078,7 +1216,7 @@ before calling `drive()`; the core check does not depend on it.
   is missing or not `2`, or lacks a field that version requires. Anchors are not migrated.
 - **Fork.** A fork inherits no active wait. If its open run started in another session
   (`user.message.session_id`, or `open_run_session_id` on an anchor), the fork owns nothing of
-  it, so only a new `UserMessage` acts on it. `ResumeDelay`, `ApprovalDecision` and `Cancel`
+  it (its cancel flag included), so only a new `UserMessage` acts on it. `ResumeDelay`, `ApprovalDecision` and `Cancel`
   return `NoOp` (`stale_wake`, `stale_approval` and `idle`), and a `UserMessage` whose
   `message_id` was already accepted returns `NoOp(duplicate_message)`; each of these appends
   nothing, evaluates no authorization, and reports no park (`park_reason`, `wake_id` and
@@ -1134,13 +1272,15 @@ wire-valid OpenRouter request:
      `system` message).
    - `assistant.message` → `assistant` message with non-empty `text` content and/or
      `tool_calls`; if text is empty and tool_calls exist, `content` is omitted/None; never an
-     empty-string content assistant message without tool_calls.
+     empty-string content assistant message without tool_calls. With `interrupted`, `content` is
+     `text` followed by exactly `"\n\n[interrupted by the user]"`.
    - `execute.result` → `tool` message with matching `tool_call_id` and its `content`.
 4. Every assistant `tool_call` must be immediately followed by exactly one matching `tool`
-   message. Dangling calls (crash/cancel/deadline/superseded approval) are closed with a
-   synthetic non-empty tool result: `{"status":"interrupted"}` normally, `{"status":"superseded"}`
-   when the call was approval-superseded, or the stored `Unconfirmed` JSON for
-   `step.unconfirmed`. Extra orphan tool messages are dropped.
+   message. A call with no `execute.result` (a run that is still open or ended in `turn.failed`,
+   or an older journal's cancelled or superseded run) is closed with a synthetic non-empty tool
+   result: `{"status":"interrupted"}` normally, `{"status":"superseded"}` when the call was
+   approval-superseded, or the stored `Unconfirmed` JSON for `step.unconfirmed`. Extra orphan tool
+   messages are dropped.
 5. No empty content blocks/messages. Consecutive same-role messages are allowed and are not
    merged by the projection: a `user.message` followed by its `runtime.update`, or two
    `user.message` records with no reply between them (a run abandoned before its first reply),
@@ -1186,9 +1326,27 @@ wire-valid OpenRouter request:
 - Artifact bytes are content-addressed and immutable; `ArtifactRef.sha256` is the lowercase hex
   SHA-256 of the stored bytes.
 
+**Large values leave the record.** Two host settings: `inline_limit_bytes` (default 262144) and
+`max_snapshot_bytes` (default none). The spill itself is not a host choice.
+
+- A snapshot whose base64 text exceeds `inline_limit_bytes`: the raw snapshot bytes
+  (`application/octet-stream`) are put in the `ArtifactStore` before the append and
+  `tool.parked.state_artifact` refers to them (§5.7). Resume loads them; script and outcome are the
+  same as inline. `max_snapshot_bytes` caps the raw bytes (§5.7).
+- A tool result whose canonical JSON (UTF-8) exceeds `inline_limit_bytes`: that JSON
+  (`application/json`) is put in the store, `step.completed.result_artifact` refers to it and
+  `result` is null. This is invisible to the script: on every pass, the first one included, it
+  gets the full value as parsed from that canonical JSON, so object keys are in canonical order.
+  It differs from `artifact`, a reference the TOOL returned and the script sees as a
+  reference.
+- A failed put or get fails the invocation like a failed output spill (nothing is appended). Loaded
+  bytes are checked against `sha256`.
+- Spilled artifacts must live as long as the session's journal.
+
 ### 5.11 Lease, CAS and serverless concurrency
 
-- Every invocation holds a fenced session lease for its duration; every append passes both
+- Every `drive()` invocation holds a fenced session lease for its duration (only the cancel flag
+  of §3.1 is written without one); every append passes both
   `expected_offset` and `lease_token`. Two concurrent invocations for the same session cannot both
   execute: the second gets `LeaseError` at `acquire_lease` (or `ConflictError` on CAS) →
   `SessionBusy`. The host edge may queue or return 409/429.
@@ -1203,7 +1361,8 @@ wire-valid OpenRouter request:
      be bounded by the time left before `deadline_at`; `deadline_at` reaches them as `ModelClient`
      (§3.4), `ToolContext` (§3.5) and `SandboxContext` (§3.3) `deadline_at`. A host whose
      `deadline_at` is the hard kill time minus `margin` therefore sets
-     `lease_padding_s > margin + max_clock_skew`.
+     `lease_padding_s > margin + max_clock_skew`. A journal that grants a lease early (§3.1) is
+     not covered by this rule for requests already sent; rule 2 is.
   2. An unsafe tool that needs exactly-once effects MUST deduplicate on `correlation_id` itself:
      if a worker is paused or killed past the rule above, a second worker can dispatch the same
      step while the first request is still in flight. A call the model issues again after
@@ -1221,20 +1380,21 @@ stream events:
 
 | Commit | Client stream events |
 |---|---|
-| `llm.response` (+ `assistant.message`) | at most one `text.delta` (the whole text, with `generation_id`) |
-| LLM failure retry/terminal | `generation.aborted` / `turn.failed` |
+| `user.message` | `turn.started` (last in its append) |
+| stream-only append during a model call | `text.delta` |
+| `llm.response` (+ `assistant.message`) | a last `text.delta` with the text not yet committed, if any |
+| model call failed, or a lost generation (§5.3) | `generation.aborted` |
 | `step.started` | `tool.started` |
 | `step.completed` / `step.unconfirmed` | `tool.completed` (`status` ok/error/unconfirmed) |
 | `tool.parked` + `turn.parked(approval)` | `tool.parked`, `approval.requested`, `turn.parked` |
 | `turn.parked(delay)` / `turn.paused(deadline)` | `turn.parked` |
 | `turn.done` / `turn.failed` | `turn.done` / `turn.failed` |
 
-Clients resume via `StreamSink.read(stream_id, next_offset)`. This version does not stream tokens
-(§3.4): the text of a generation arrives as one `text.delta`, in the commit that holds its
-`llm.response`, after the model call has finished, so clients gain no time-to-first-token.
-`generation.aborted` is a stream-only marker that a model attempt failed; no `text.delta` carries
-its `generation_id`, so clients have nothing to discard. Private journal data never appears in
-stream events.
+Clients resume via `StreamSink.read(stream_id, next_offset)`. Reply text arrives while the model is
+still producing it when the client streams (§3.4). A client keeps the `text.delta`s of a generation
+unless `generation.aborted` names it, and then discards them; every generation whose text will not be
+kept gets one. The text of an interrupted reply is kept. Private journal data never appears in stream
+events.
 
 ### 5.13 Journal backend semantics (shared contract)
 
@@ -1249,8 +1409,8 @@ contract suite enforces them:
   `replayed=True`; same key + different payload raises `IdempotentReplayError`.
 - **Fork errors.** `fork()` raises `ConflictError` for an unknown source session, an
   out-of-range offset, or an existing target (the protocol's single fork failure type).
-- **Fork stream.** A fork inherits journal history by pointer but **not** the outbox: its
-  client stream starts at offset 0.
+- **Fork stream.** A fork inherits journal history but **not** the outbox: its client stream
+  starts at offset 0.
 - **Stream-only appends.** An append with no records leaves `tail_offset` unchanged and only
   extends the outbox; several such appends at the same expected offset are legal and get
   consecutive stream offsets.
@@ -1268,6 +1428,9 @@ contract suite enforces them:
 - Tightening validation, changing field meaning/type, or adding a new `type` discriminator value
   to an existing union is breaking: bump `v` (and schema major version) or introduce a new
   record/union type handled explicitly.
+- Before 1.0 a minor spec version may make a breaking change without raising `v`; `DECISIONS.md`
+  lists each one. 0.2 and 0.3 workers MUST NOT share sessions (a 0.2 reader ignores
+  `result_artifact`); 0.3 reads 0.2 journals.
 - `spec/schema.json` is generated from the reference models by
   `examples/iris-py/scripts/export_schema.py`; the reference's tests fail when the committed
   file is stale. Every tagged union member requires `type` and `v` on the wire. Names under
@@ -1284,12 +1447,13 @@ contract suite enforces them:
   - `schema_cases.json`: text and identifier constraints (§2.8).
   - `vectors.json`: `drive()` scenarios (journal in, input, expected outcome and records).
   - `journal.json`: the `Journal` contract (§3.1, §5.13).
+  - `host.json`: host liveness scenarios (§3.6).
 
 ---
 
 ## 7. Non-goals recap
 
 Agents are defined by pure data: tools, skills, prompts, budgets. Sub-agents, cron/scheduling,
-RAG/memory, UI presence, persistent workspace containers, provider-specific wire features and
-control-plane auth are deliberately outside `iris.core`; implement them as tools behind
+RAG/memory, UI presence, message queues, the life of a sandbox or computer, provider-specific wire
+features and control-plane auth are deliberately outside `iris.core`; implement them as tools behind
 `HostBridge`, records, or host adapters.

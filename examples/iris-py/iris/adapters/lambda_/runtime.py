@@ -30,7 +30,11 @@ import psycopg
 
 from iris.adapters.artifacts import LocalDiskArtifactStore, S3ArtifactStore
 from iris.adapters.lambda_.principal import PrincipalResolver, RequestContextPrincipalResolver
-from iris.adapters.lambda_.scheduler import EventBridgeScheduler, RecordingScheduler
+from iris.adapters.lambda_.scheduler import (
+    EventBridgeScheduler,
+    HostScheduler,
+    RecordingScheduler,
+)
 from iris.adapters.lambda_.summarizer import (
     DEFAULT_MAX_SUMMARY_CHARS,
     DeterministicSummarizer,
@@ -60,7 +64,6 @@ if TYPE_CHECKING:
         Journal,
         ModelClient,
         Sandbox,
-        Scheduler,
         StreamSink,
         Summarizer,
         ToolRegistry,
@@ -238,7 +241,7 @@ class Runtime:
     registry: ToolRegistry
     model: ModelClient
     artifacts: ArtifactStore
-    scheduler: Scheduler
+    scheduler: HostScheduler
     clock: Clock
     ids: IdGen
     system_prompt: str
@@ -444,7 +447,7 @@ def _build_artifacts(env: Mapping[str, str]) -> ArtifactStore:
     return LocalDiskArtifactStore(env.get("IRIS_ARTIFACT_DIR", DEFAULT_ARTIFACT_DIR))
 
 
-def _build_scheduler(env: Mapping[str, str]) -> Scheduler:
+def _build_scheduler(env: Mapping[str, str]) -> HostScheduler:
     """Build the wake scheduler from IRIS_SCHEDULER_MODE."""
     mode = env.get("IRIS_SCHEDULER_MODE", "recording").strip().lower()
     if mode == "eventbridge":

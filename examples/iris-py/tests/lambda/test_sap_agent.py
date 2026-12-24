@@ -236,6 +236,7 @@ def test_full_approval_timeout_unconfirmed_verify_story_in_memory() -> None:  # 
     assert outcome1["reason"] == "approval"
     assert outcome1["call_id"]
     assert _events_by_type(first) == [
+        "turn.started",
         "tool.started",
         "tool.completed",
         "tool.parked",
@@ -274,6 +275,7 @@ def test_full_approval_timeout_unconfirmed_verify_story_in_memory() -> None:  # 
         "tool.started",
         "tool.completed",
         "text.delta",
+        "text.delta",
         "turn.done",
     ]
     completed = [event for event in stream_events(second) if event["type"] == "tool.completed"]
@@ -281,8 +283,10 @@ def test_full_approval_timeout_unconfirmed_verify_story_in_memory() -> None:  # 
     assert completed[0]["status"] == "unconfirmed"
     assert completed[1]["tool"] == "sap.order_status"
     assert completed[1]["status"] == "ok"
-    text_delta = next(event for event in stream_events(second) if event["type"] == "text.delta")
-    assert APPROVAL_FINAL_TEXT in as_str(text_delta["delta"])
+    reply = "".join(
+        as_str(event["delta"]) for event in stream_events(second) if event["type"] == "text.delta"
+    )
+    assert APPROVAL_FINAL_TEXT in reply
 
     order = backend.get_order("4711")
     assert order is not None
@@ -313,7 +317,8 @@ def test_full_approval_timeout_unconfirmed_verify_story_in_memory() -> None:  # 
         if isinstance(record, StepCompleted) and record.step_key == change_started[0].step_key
     ]
     assert change_completed == []
-    assert scheduler.wakes == []
+    # the approval park's own expiry wake, and no other
+    assert [wake[0] for wake in scheduler.wakes] == [session_id]
 
 
 def test_full_delay_park_wake_retry_story_in_memory() -> None:  # noqa: PLR0915  # end-to-end story assertions
@@ -340,7 +345,11 @@ def test_full_delay_park_wake_retry_story_in_memory() -> None:  # noqa: PLR0915 
     assert outcome2["reason"] == "delay"
     assert outcome2["wake_at"] == "2026-12-23T00:00:01Z"
     wake_id = as_str(outcome2["wake_id"])
-    assert scheduler.wakes == [(session_id, wake_id, "2026-12-23T00:00:01Z")]
+    approval_wake_id = as_str(first_outcome["wake_id"])
+    assert scheduler.wakes == [
+        (session_id, approval_wake_id, as_str(first_outcome["wake_at"])),
+        (session_id, wake_id, "2026-12-23T00:00:01Z"),
+    ]
     assert second["wake_scheduled"] is True
     parked_events = [event for event in stream_events(second) if event["type"] == "turn.parked"]
     assert parked_events
@@ -374,7 +383,7 @@ def test_full_delay_park_wake_retry_story_in_memory() -> None:  # noqa: PLR0915 
     deltas = [
         as_str(event["delta"]) for event in stream_events(third) if event["type"] == "text.delta"
     ]
-    assert any(DELAY_FINAL_TEXT in delta for delta in deltas)
+    assert DELAY_FINAL_TEXT in "".join(deltas)
 
     order = backend.get_order("4712")
     assert order is not None
@@ -413,6 +422,9 @@ class _FailingScheduler:
     def schedule_wake(self, session_id: str, wake_id: str, wake_at: str) -> None:
         msg = f"boom {session_id} {wake_id} {wake_at}"
         raise RuntimeError(msg)
+
+    def schedule_recovery(self, session_id: str, at: str) -> None:
+        pass
 
 
 def test_scheduler_failure_still_returns_delay_outcome() -> None:

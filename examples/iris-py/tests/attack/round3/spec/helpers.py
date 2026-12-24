@@ -68,6 +68,14 @@ class CrashAfter(Journal):
         self.record_type: str | None = record_type
 
     @override
+    def request_cancel(self, session_id: str, run_id: str) -> None:
+        self.inner.request_cancel(session_id, run_id)
+
+    @override
+    def cancel_requested(self, session_id: str, run_id: str) -> bool:
+        return self.inner.cancel_requested(session_id, run_id)
+
+    @override
     def read(self, session_id: str, from_offset: int = 0) -> JournalRead:
         return self.inner.read(session_id, from_offset)
 

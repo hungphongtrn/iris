@@ -31,6 +31,7 @@ from iris.core.types import (
 INTERRUPTED_RESULT = '{"status":"interrupted"}'
 SUPERSEDED_RESULT = '{"status":"superseded"}'
 EMPTY_USER_PLACEHOLDER = "(empty message)"
+INTERRUPTED_CUE = "\n\n[interrupted by the user]"
 
 
 def _non_empty(text: str | None, placeholder: str = "(empty)") -> str:
@@ -178,10 +179,11 @@ def _append_assistant(
     calls = _normalized_calls(record.tool_calls, pairing.seen_ids, start)
     if not record.text and not calls:
         return
+    text = record.text + INTERRUPTED_CUE if record.interrupted else record.text
     messages.append(
         ChatMessage(
             role="assistant",
-            content=record.text or None,
+            content=text or None,
             tool_calls=[call for call, _original in calls] or None,
         )
     )

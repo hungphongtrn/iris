@@ -16,6 +16,7 @@ journaling protocol:
 """
 
 import base64
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,9 +24,17 @@ from typing import TYPE_CHECKING, cast, override
 
 from pydantic import BaseModel
 
-from iris.core.canonical import args_hash, json_value, sanitize_mark, sanitize_text
+from iris.core.canonical import (
+    SanitizeMark,
+    args_hash,
+    canonical_json,
+    json_value,
+    sanitize_mark,
+    sanitize_text,
+)
 from iris.core.errors import AbortPassError, ParkExecutionError
 from iris.core.protocols import ArtifactStore, HostBridge, ToolContext, ToolRegistry
+from iris.core.spill import DEFAULT_INLINE_LIMIT_BYTES, load_artifact
 from iris.core.types import (
     AppendResult,
     ApprovalDecided,
@@ -37,6 +46,7 @@ from iris.core.types import (
     JournalRecord,
     LeaseToken,
     LlmRequest,
+    LlmResponse,
     Pending,
     PendingHostCall,
     Principal,
@@ -68,6 +78,8 @@ ABORT_UNCONFIRMED = "unconfirmed"
 ABORT_REPLAY_DIVERGED = "replay_diverged"
 ABORT_MAX_TOOL_CALLS = "max_tool_calls_per_turn"
 ABORT_LEASE_LOST = "lease_lost"
+ABORT_CANCELLED = "cancelled"
+ABORT_ARTIFACT = "artifact_failed"
 
 _STEP_RECORDS = (
     StepStarted,
@@ -115,6 +127,10 @@ class BridgeContext:
     """Asked before a retry dispatch; a passed deadline pauses the run instead."""
     deadline_at: datetime | None = None
     """The invocation deadline, handed to every tool handler in its ToolContext."""
+    cancel_requested: Callable[[], bool] | None = None
+    """Asked before every tools.call and retry dispatch; a set flag ends the run."""
+    inline_limit_bytes: int = DEFAULT_INLINE_LIMIT_BYTES
+    """Results whose canonical JSON is larger go to the ArtifactStore."""
 
 
 def unconfirmed_for(registry: ToolRegistry, step_key: str, tool_name: str) -> Unconfirmed:
@@ -173,6 +189,7 @@ class SessionLog:
         self.user_messages: list[UserMessageRecord] = []
         self.assistant_messages_by_run: dict[str, list[AssistantMessage]] = {}
         self.llm_requests_by_run: dict[str, list[LlmRequest]] = {}
+        self.responded_generations: set[str] = set()
         self.user_messages_by_run: dict[str, list[UserMessageRecord]] = {}
         self.approval_decisions: dict[str, ApprovalDecided] = {}
         self.tool_parked: dict[str, ToolParked] = {}
@@ -213,6 +230,8 @@ class SessionLog:
                 self.llm_requests_by_run.setdefault(record.run_id, []).append(record)
         elif isinstance(record, TurnParkedRecord):
             self.turn_parks.append(record)
+        elif isinstance(record, LlmResponse):
+            self.responded_generations.add(record.generation_id)
         else:
             self._index_control(record)
 
@@ -318,6 +337,8 @@ class JournalBridge(HostBridge):
         self._calls = context.calls_before
         self._parks_this_pass = 0
         self._visited: set[str] = set()
+        self.failure: Exception | None = None
+        """The ArtifactStore error behind an ABORT_ARTIFACT abort, for drive to re-raise."""
 
     @property
     def visited(self) -> set[str]:
@@ -381,6 +402,7 @@ class JournalBridge(HostBridge):
 
         SPEC §5.4.
         """
+        self._check_cancelled()
         tool_name = sanitize_text(tool_name)
         self._calls += 1
         if self._calls > self._ctx.budget.max_tool_calls_per_turn:
@@ -465,19 +487,9 @@ class JournalBridge(HostBridge):
 
         SPEC §5.4.
         """
-        self._log.append(
-            [
-                StepCompleted(
-                    step_key=step_key,
-                    result=result,
-                    tool=tool_name,
-                    args_hash=digest,
-                    pass_id=self._ctx.pass_id,
-                )
-            ],
-            key=f"step.completed:{step_key}:undispatched",
-        )
-        return result
+        record, seen = self._completed(step_key, result, tool=tool_name, args_hash=digest)
+        self._log.append([record], key=f"step.completed:{step_key}:undispatched")
+        return seen
 
     def _unsafe_retry_interrupted(
         self, tool_name: str, records: list[JournalRecord], pending: StepPending
@@ -497,6 +509,9 @@ class JournalBridge(HostBridge):
         """
         if completed.artifact is not None:
             return completed.artifact.model_dump(mode="json")
+        ref = completed.result_artifact
+        if ref is not None:
+            return self._artifact_io(lambda: json.loads(load_artifact(self._artifacts, ref)))
         return completed.result
 
     def _own_wake_fired(self, pending: StepPending) -> bool:
@@ -561,7 +576,8 @@ class JournalBridge(HostBridge):
         digest: str,
         attempt: int,
     ) -> object:
-        """Dispatch another attempt of a step, unless the deadline has passed."""
+        """Dispatch another attempt of a step, unless the run was cancelled or time is up."""
+        self._check_cancelled()
         if self._ctx.past_deadline is not None and self._ctx.past_deadline():
             raise AbortPassError(ABORT_DEADLINE)
         self._start(step_key, tool_name, digest, attempt)
@@ -749,20 +765,13 @@ class JournalBridge(HostBridge):
         except ValueError as exc:
             return self._reject_result(step_key, tool_name, digest, policy, str(exc))
         mark = sanitize_mark(result.model_dump() if isinstance(result, BaseModel) else result)
+        record, seen = self._completed(step_key, value, mark)
         self._log.append(
-            [
-                StepCompleted(
-                    step_key=step_key,
-                    result=value,
-                    pass_id=self._ctx.pass_id,
-                    sanitized=mark.sanitized,
-                    raw_sha256=mark.raw_sha256,
-                )
-            ],
+            [record],
             [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="ok")],
             key=f"step.completed:{step_key}",
         )
-        return value
+        return seen
 
     def _reject_result(
         self, step_key: str, tool_name: str, digest: str, policy: ToolPolicy, problem: str
@@ -785,18 +794,13 @@ class JournalBridge(HostBridge):
         delay_parks = self._ctx.delay_parks + self._parks_this_pass
         if delay_parks >= self._ctx.budget.max_wakeups:
             limited = WaitLimitExceeded(note=pending.note)
+            record, seen = self._completed(step_key, limited.model_dump(mode="json"))
             self._log.append(
-                [
-                    StepCompleted(
-                        step_key=step_key,
-                        result=limited.model_dump(mode="json"),
-                        pass_id=self._ctx.pass_id,
-                    )
-                ],
+                [record],
                 [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="ok")],
                 key=f"step.completed:{step_key}",
             )
-            return limited.model_dump(mode="json")
+            return seen
         self._log.append(
             [
                 StepPending(
@@ -875,21 +879,59 @@ class JournalBridge(HostBridge):
         result: dict[str, object] = {"status": "error", "code": code, "step_key": step_key}
         if detail is not None:
             result["detail"] = sanitize_text(detail)
-        mark = sanitize_mark(detail)
+        record, seen = self._completed(step_key, result, sanitize_mark(detail))
         self._log.append(
-            [
-                StepCompleted(
-                    step_key=step_key,
-                    result=result,
-                    pass_id=self._ctx.pass_id,
-                    sanitized=mark.sanitized,
-                    raw_sha256=mark.raw_sha256,
-                )
-            ],
+            [record],
             [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="error")],
             key=f"step.completed:{step_key}:error",
         )
-        return result
+        return seen
+
+    def _completed(
+        self,
+        step_key: str,
+        value: object,
+        mark: SanitizeMark | None = None,
+        *,
+        tool: str | None = None,
+        args_hash: str | None = None,
+    ) -> tuple[StepCompleted, object]:
+        """`step.completed` for a JSON value, and the value as the script gets it.
+
+        Past the inline limit the value is stored as an artifact, and the script gets it
+        parsed from the stored canonical JSON, as every replay does.
+
+        SPEC §5.10.
+        """
+        data = canonical_json(value).encode("utf-8")
+        ref, seen = None, value
+        if len(data) > self._ctx.inline_limit_bytes:
+            ref = self._artifact_io(lambda: self._artifacts.put(data, "application/json"))
+            seen = json.loads(data)
+        record = StepCompleted(
+            step_key=step_key,
+            result=value if ref is None else None,
+            result_artifact=ref,
+            pass_id=self._ctx.pass_id,
+            tool=tool,
+            args_hash=args_hash,
+            sanitized=mark is not None and mark.sanitized,
+            raw_sha256=None if mark is None else mark.raw_sha256,
+        )
+        return record, seen
+
+    def _artifact_io[T](self, work: Callable[[], T]) -> T:
+        """Run ArtifactStore work so its failure fails the drive, not the script."""
+        try:
+            return work()
+        except Exception as exc:
+            self.failure = exc
+            raise AbortPassError(ABORT_ARTIFACT) from exc
+
+    def _check_cancelled(self) -> None:
+        """Abort the pass when the run's cancel flag is set."""
+        if self._ctx.cancel_requested is not None and self._ctx.cancel_requested():
+            raise AbortPassError(ABORT_CANCELLED)
 
     def _diverge(self, step_key: str, tool_name: str, detail: str) -> None:
         """Fail closed: abort the pass with a ReplayDiverged payload."""

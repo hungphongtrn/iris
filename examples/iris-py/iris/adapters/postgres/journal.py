@@ -541,6 +541,29 @@ class PgJournal:
             msg = f"session {session_id}: lease is not held by this token"
             raise LeaseError(msg)
 
+    def request_cancel(self, session_id: str, run_id: str) -> None:
+        """Set a run's cancel flag (see Journal.request_cancel).
+
+        The flag has its own table with no foreign key, so this never waits on the
+        session row the lease holder locks.
+        """
+        with self._connection() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO cancel_requests (session_id, run_id)"
+                " SELECT session_id, %s FROM sessions WHERE session_id = %s"
+                " ON CONFLICT DO NOTHING",
+                (run_id, session_id),
+            )
+
+    def cancel_requested(self, session_id: str, run_id: str) -> bool:
+        """Read a run's cancel flag (see Journal.cancel_requested)."""
+        with self._connection() as conn, conn.transaction():
+            row = conn.execute(
+                "SELECT 1 FROM cancel_requests WHERE session_id = %s AND run_id = %s",
+                (session_id, run_id),
+            ).fetchone()
+        return row is not None
+
     def append(  # noqa: PLR0913, PLR0917  # signature fixed by the Journal protocol
         self,
         session_id: str,

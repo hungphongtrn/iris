@@ -58,15 +58,15 @@ def test_drive_happy_path_returns_outcome_and_stream_page() -> None:
     assert outcome["type"] == "turn.done"
     assert outcome["stop_reason"] == "assistant"
     events = stream_events(response)
-    assert [event["type"] for event in events] == ["text.delta", "turn.done"]
-    assert stream_next_offset(response) == 2
+    assert [event["type"] for event in events] == ["turn.started", "text.delta", "turn.done"]
+    assert stream_next_offset(response) == 3
     stream = as_dict(response["stream"])
     assert stream["up_to_date"] is True
 
     read = invoke(runtime, {"op": "read_stream", "session_id": "sess-1", "offset": 0})
     assert read["ok"] is True
-    assert stream_next_offset(read) == 2
-    after = invoke(runtime, {"op": "read_stream", "session_id": "sess-1", "offset": 2})
+    assert stream_next_offset(read) == 3
+    after = invoke(runtime, {"op": "read_stream", "session_id": "sess-1", "offset": 3})
     assert stream_events(after) == []
     after_stream = as_dict(after["stream"])
     assert after_stream["up_to_date"] is True
@@ -117,7 +117,7 @@ def test_proxy_v2_event_wraps_success_and_base64_body() -> None:
     payload = as_dict(json.loads(raw_body))
     assert payload["ok"] is True
     assert as_dict(payload["outcome"])["type"] == "turn.done"
-    assert stream_events(payload)[0]["type"] == "text.delta"
+    assert stream_events(payload)[0]["type"] == "turn.started"
 
     b64_body = json.dumps(
         {
@@ -206,7 +206,7 @@ def test_create_session_read_stream_and_fork() -> None:
     )
     assert with_input["op"] == "create_session"
     assert as_dict(with_input["outcome"])["type"] == "turn.done"
-    assert stream_next_offset(with_input) == 2
+    assert stream_next_offset(with_input) == 3
 
     records = runtime.journal.read("with-input").records
     assert len(records) >= 4
@@ -264,8 +264,8 @@ def test_deadline_derived_from_remaining_time_pauses_before_llm() -> None:
     assert outcome["wake_at"] is None
     assert model.requests == []
     events = stream_events(response)
-    assert [event["type"] for event in events] == ["turn.parked"]
-    assert events[0]["reason"] == "deadline"
+    assert [event["type"] for event in events] == ["turn.started", "turn.parked"]
+    assert events[1]["reason"] == "deadline"
 
 
 def test_context_without_remaining_time_still_drives() -> None:

@@ -50,6 +50,7 @@ def test_end_to_end_tool_call_and_final_answer() -> None:
     results = harness.records_of("s1", ExecuteResultRecord)
     assert results[0].status == "ok"
     assert harness.stream_types("s1") == [
+        "turn.started",
         "tool.started",
         "tool.completed",
         "text.delta",
@@ -103,7 +104,12 @@ def test_model_error_retries_with_generation_aborted() -> None:
     assert isinstance(outcome, TurnDone)
     requests = harness.records_of("s1", LlmRequest)
     assert [r.attempt for r in requests] == [1, 2]
-    assert harness.stream_types("s1") == ["generation.aborted", "text.delta", "turn.done"]
+    assert harness.stream_types("s1") == [
+        "turn.started",
+        "generation.aborted",
+        "text.delta",
+        "turn.done",
+    ]
 
 
 def test_model_error_terminal_fails_turn() -> None:
@@ -112,7 +118,7 @@ def test_model_error_terminal_fails_turn() -> None:
     assert isinstance(outcome, TurnFailed)
     assert outcome.code == "llm_error"
     assert harness.record_types("s1")[-1] == "turn.failed"
-    assert harness.stream_types("s1") == ["generation.aborted", "turn.failed"]
+    assert harness.stream_types("s1") == ["turn.started", "generation.aborted", "turn.failed"]
 
 
 def test_llm_restart_limit_terminates_retries() -> None:

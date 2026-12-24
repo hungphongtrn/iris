@@ -3,7 +3,7 @@ Transform: AWS::Serverless-2016-10-31
 Description: >-
   iris durable agent core on AWS: Lambda container image, Function URL (IAM auth),
   RDS Postgres in private subnets behind RDS Proxy, Secrets Manager credentials,
-  S3 artifacts bucket, and EventBridge Scheduler wake invokes.
+  S3 artifacts bucket, and EventBridge Scheduler wake and recovery invokes.
 
 Parameters:
   StageName:
@@ -268,8 +268,8 @@ Resources:
       MemorySize: !Ref LambdaMemorySize
       Timeout: !Ref LambdaTimeout
       ReservedConcurrentExecutions: !Ref LambdaReservedConcurrency
-      # Wakes are asynchronous invocations: a failed one (busy, transient error,
-      # crash or timeout) is retried with backoff, then dead-lettered. The retry
+      # Wakes and recoveries are asynchronous invocations: a failed one (busy,
+      # transient error, crash or timeout) is retried with backoff, then dead-lettered. The retry
       # delays are fixed by Lambda (about 60 s, then 120 s: 180 s in total), so
       # LambdaTimeout.MaxValue keeps 2 x timeout + lease padding (8 s by default)
       # + 30 s margin within 180 s (2 x 70 + 8 + 30 = 178).
@@ -362,7 +362,7 @@ Outputs:
     Description: S3 bucket for ArtifactRef spill
     Value: !Ref ArtifactsBucket
   WakeDeadLetterQueueUrl:
-    Description: Queue holding wake invocations whose retries were exhausted
+    Description: Queue holding wake and recovery invocations whose retries were exhausted
     Value: !Ref WakeDeadLetterQueue
   WakeScheduleGroupName:
     Description: EventBridge Scheduler group for iris wake schedules

@@ -179,7 +179,12 @@ def test_generation_aborted_event_is_streamed() -> None:
     )
     harness = make_harness([result])
     harness.drive("s1", user())
-    assert harness.stream_types("s1") == ["text.delta", "generation.aborted", "turn.done"]
+    assert harness.stream_types("s1") == [
+        "turn.started",
+        "text.delta",
+        "generation.aborted",
+        "turn.done",
+    ]
 
 
 def test_non_execute_tool_name_is_rejected() -> None:
@@ -197,7 +202,7 @@ def test_replay_completeness_fails_closed_when_script_skips_a_step() -> None:
     session_created = SessionCreated(session_id="s1", manifest=harness.registry.manifest())
     seed: list[JournalRecord] = [
         session_created,
-        UserMessageRecord(principal=PRINCIPAL, text="go", run_id="run-1"),
+        UserMessageRecord(principal=PRINCIPAL, text="go", message_id="m1", run_id="run-1"),
         LlmRequest(
             generation_id="gen-1",
             request={},
@@ -222,7 +227,7 @@ def test_replay_completeness_fails_closed_when_script_skips_a_step() -> None:
     ]
     harness.journal.append("s1", 0, token, "seed", seed)
     harness.journal.release_lease("s1", token)
-    harness.drive("s1", user())
+    harness.drive("s1", UserMessage(principal=PRINCIPAL, text="go", message_id="m1"))
     result = harness.records_of("s1", ExecuteResultRecord)[0]
     assert result.status == "replay_diverged"
     assert '"run-1.t0.c5"' in result.content

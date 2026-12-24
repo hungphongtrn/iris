@@ -2,40 +2,53 @@
 
 The handler accepts either:
   * a plain invocation envelope (DriveEvent / ReadStreamEvent / WakeEvent /
-    CreateSessionEvent / ForkEvent), or
+    RecoverEvent / CancelEvent / CreateSessionEvent / ForkEvent), or
   * an API Gateway / Function URL proxy event whose JSON body is that envelope.
 
 It validates the envelope with Pydantic, derives deadline_at from
-context.get_remaining_time_in_millis() minus a safety margin, calls drive(), arms
-a wake schedule for TurnParked(delay) and an immediate continuation for
-TurnParked(deadline) (re-arming either when a NoOp reports it as still active), and
-returns the Outcome JSON plus the next client stream page. Invalid input becomes a
-400-style error response; handler() never lets an exception escape. The deployed
-function is entrypoint(), which fails an unfinished wake invocation so the platform
+context.get_remaining_time_in_millis() minus a safety margin, arms a recovery for
+the case that this invocation dies, calls drive(), arms the wake of a park (again
+when a NoOp reports it as still active; see liveness.py), and returns the Outcome
+JSON plus the next client stream page. Invalid input becomes a 400-style error
+response; handler() never lets an exception escape. The deployed function is
+entrypoint(), which fails an unfinished wake or recover invocation so the platform
 redelivers it.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import contextlib
 import json
 import logging
+import uuid
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 import psycopg
-from pydantic import ValidationError
 
-from iris.adapters.lambda_ import events as envelope_events
 from iris.adapters.lambda_.events import (
+    CancelEvent,
     CreateSessionEvent,
     DriveEvent,
     ForkEvent,
     LambdaEvent,
     ReadStreamEvent,
+    RecoverEvent,
     WakeEvent,
+)
+from iris.adapters.lambda_.liveness import arm_recovery, recovery_input, wake_request
+from iris.adapters.lambda_.request import (
+    HTTP_ACCEPTED,
+    HTTP_CONFLICT,
+    HTTP_FORBIDDEN,
+    HTTP_INTERNAL,
+    HTTP_OK,
+    HTTP_UNAUTHORIZED,
+    HTTP_UNAVAILABLE,
+    RequestError,
+    error_payload,
+    extract_envelope,
+    is_proxy_event,
 )
 from iris.adapters.lambda_.runtime import Runtime, get_runtime
 from iris.core.errors import ConflictError, JournalIntegrityError, LeaseError
@@ -47,14 +60,11 @@ from iris.core.types import (
     Input,
     InputRejected,
     NoOp,
-    Outcome,
     Principal,
     ResumeDelay,
     SessionBusy,
     SessionCreated,
-    TurnParked,
     UserMessage,
-    format_timestamp,
 )
 
 if TYPE_CHECKING:
@@ -66,17 +76,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 HEADERS_JSON = {"content-type": "application/json"}
-MAX_VALIDATION_ERRORS = 20
-DEADLINE_CONTINUATION_DELAY_S = 5
-"""Lead time of a deadline continuation; past at() times are undocumented in EventBridge."""
-HTTP_OK = 200
-HTTP_BAD_REQUEST = 400
-HTTP_UNAUTHORIZED = 401
-HTTP_FORBIDDEN = 403
-HTTP_CONFLICT = 409
-HTTP_INTERNAL = 500
-HTTP_UNAVAILABLE = 503
-
 RETRYABLE_STORE_ERRORS = frozenset(
     {
         "InterfaceError",
@@ -90,114 +89,10 @@ RETRYABLE_STORE_ERRORS = frozenset(
 
 
 class WakeRetryError(Exception):
-    """A wake invocation did not finish; failing it makes the platform redeliver it.
+    """A wake or recover invocation did not finish; failing it makes the platform redeliver it.
 
     The platform bounds the retries and dead-letters the event when they run out.
     """
-
-
-class _RequestError(Exception):
-    """Structured error that maps to an HTTP-style error response."""
-
-    def __init__(  # noqa: PLR0913  # explicit HTTP error fields
-        self,
-        status: int,
-        code: str,
-        message: str,
-        details: list[dict[str, object]] | None = None,
-        *,
-        retryable: bool = False,
-        retry_after_ms: int | None = None,
-    ) -> None:
-        """Store status/code/message, optional details and retry hints."""
-        self.status = status
-        self.code = code
-        self.message = message
-        self.details = details
-        self.retryable = retryable
-        self.retry_after_ms = retry_after_ms
-        super().__init__(message)
-
-
-def _error_payload(
-    status: int,
-    code: str,
-    message: str,
-    details: list[dict[str, object]] | None = None,
-) -> dict[str, object]:
-    """Build the error response body shared by plain and proxy responses."""
-    error: dict[str, object] = {"code": code, "message": message}
-    if details is not None:
-        error["details"] = details
-    return {"ok": False, "status": status, "error": error}
-
-
-def _details_from_validation(exc: ValidationError) -> list[dict[str, object]]:
-    """Convert Pydantic validation errors into JSON-safe compact details."""
-    return [
-        {
-            "loc": [str(part) for part in item["loc"]],
-            "msg": str(item["msg"]),
-            "type": str(item["type"]),
-        }
-        for item in exc.errors()[:MAX_VALIDATION_ERRORS]
-    ]
-
-
-def _is_proxy_event(event: object) -> bool:
-    """True for API Gateway REST/HTTP API or Lambda Function URL proxy events."""
-    if not isinstance(event, dict):
-        return False
-    mapping = cast("dict[str, object]", event)
-    if "requestContext" not in mapping:
-        return False
-    return "httpMethod" in mapping or mapping.get("version") == "2.0"
-
-
-def _decode_proxy_body(event: dict[str, object]) -> object:
-    """Extract and parse the JSON body of a proxy event."""
-    body = event.get("body")
-    if body is None or body == "":
-        raise _RequestError(HTTP_BAD_REQUEST, "invalid_body", "HTTP body is required")
-    if isinstance(body, str):
-        text = body
-        if event.get("isBase64Encoded") is True:
-            try:
-                text = base64.b64decode(body, validate=True).decode("utf-8")
-            except (binascii.Error, UnicodeDecodeError) as exc:
-                raise _RequestError(
-                    HTTP_BAD_REQUEST, "invalid_body", "body is not valid base64 UTF-8"
-                ) from exc
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise _RequestError(
-                HTTP_BAD_REQUEST, "invalid_json", f"body is not valid JSON: {exc.msg}"
-            ) from exc
-    if isinstance(body, (dict, list)):
-        return body
-    raise _RequestError(HTTP_BAD_REQUEST, "invalid_body", "HTTP body must be a JSON string")
-
-
-def _parse_envelope(data: object) -> LambdaEvent:
-    """Validate decoded data as the Lambda event envelope, mapping errors to 400."""
-    try:
-        return envelope_events.parse_envelope(data)
-    except ValidationError as exc:
-        raise _RequestError(
-            HTTP_BAD_REQUEST,
-            "invalid_request",
-            "event does not match the iris Lambda envelope",
-            _details_from_validation(exc),
-        ) from exc
-
-
-def _extract_envelope(event: object, *, proxy: bool) -> LambdaEvent:
-    """Decode a proxy body or plain event into the validated envelope."""
-    if proxy:
-        mapping = cast("dict[str, object]", event)
-        return _parse_envelope(_decode_proxy_body(mapping))
-    return _parse_envelope(event)
 
 
 def _deadline_at(runtime: Runtime, context: object) -> datetime | None:
@@ -229,7 +124,7 @@ def _retryable_payload(
     message: str,
 ) -> dict[str, object]:
     """Build an error payload with retryable=true and a Retry-After hint."""
-    payload = _error_payload(status, code, message)
+    payload = error_payload(status, code, message)
     payload["retryable"] = True
     payload["retry_after_ms"] = runtime.retry_after_ms
     return payload
@@ -247,29 +142,6 @@ def _busy_payload(runtime: Runtime, outcome: SessionBusy) -> dict[str, object]:
     return payload
 
 
-def _wake_request(runtime: Runtime, outcome: Outcome) -> tuple[str, str, str] | None:
-    """(reason, wake_id, wake_at) to arm for an outcome, or None.
-
-    Covers a new delay/deadline park and a NoOp reporting one that is still active.
-    A re-armed wake whose time is already (nearly) past is moved just ahead of now.
-    """
-    if isinstance(outcome, TurnParked):
-        reason, wake_id, wake_at = outcome.reason, outcome.wake_id, outcome.wake_at
-    elif isinstance(outcome, NoOp) and outcome.wake_id is not None:
-        reason, wake_id, wake_at = outcome.park_reason, outcome.wake_id, outcome.wake_at
-    else:
-        return None
-    soon = runtime.clock.now() + timedelta(seconds=DEADLINE_CONTINUATION_DELAY_S)
-    if reason == "deadline":
-        return reason, wake_id, format_timestamp(soon)
-    if reason != "delay" or wake_at is None:
-        return None
-    with contextlib.suppress(ValueError, TypeError):
-        if isinstance(outcome, NoOp) and datetime.fromisoformat(wake_at) < soon:
-            return reason, wake_id, format_timestamp(soon)
-    return reason, wake_id, wake_at
-
-
 def _drive_and_page(  # noqa: PLR0913  # explicit response envelope inputs
     runtime: Runtime,
     *,
@@ -280,8 +152,20 @@ def _drive_and_page(  # noqa: PLR0913  # explicit response envelope inputs
     budget: ExecBudget | None,
     context: object,
 ) -> tuple[int, dict[str, object]]:
-    """Run drive() with the derived deadline, arm wakes, and collect the stream."""
+    """Run drive() with the derived deadline, arm timers, and collect the stream."""
     deadline_at = _deadline_at(runtime, context)
+    # The scheduler's own invocations are redelivered by the platform if they die.
+    if op not in ("wake", "recover"):
+        try:
+            arm_recovery(runtime, session_id, deadline_at)
+        except Exception as exc:
+            logger.exception("scheduling recovery failed")
+            raise RequestError(
+                HTTP_UNAVAILABLE,
+                "scheduler_unavailable",
+                "the request was not started; retry it",
+                retryable=True,
+            ) from exc
     effective_budget = budget if budget is not None else runtime.budget
     outcome = drive(
         session_id,
@@ -293,7 +177,7 @@ def _drive_and_page(  # noqa: PLR0913  # explicit response envelope inputs
     if isinstance(outcome, SessionBusy):
         return HTTP_CONFLICT, _busy_payload(runtime, outcome)
     if isinstance(outcome, InputRejected) and outcome.code == "forbidden":
-        payload = _error_payload(HTTP_FORBIDDEN, outcome.code, outcome.error)
+        payload = error_payload(HTTP_FORBIDDEN, outcome.code, outcome.error)
         payload["outcome"] = outcome.model_dump(mode="json")
         return HTTP_FORBIDDEN, payload
     result: dict[str, object] = {
@@ -302,7 +186,7 @@ def _drive_and_page(  # noqa: PLR0913  # explicit response envelope inputs
         "session_id": session_id,
         "outcome": outcome.model_dump(mode="json"),
     }
-    request = _wake_request(runtime, outcome)
+    request = wake_request(runtime, outcome)
     if request is not None:
         reason, wake_id, wake_at = request
         try:
@@ -374,14 +258,14 @@ def _check_tenant(
     owner = _session_owner_tenant(runtime.journal, session_id)
     if principal is None:
         if proxy and owner is not None:
-            raise _RequestError(
+            raise RequestError(
                 HTTP_UNAUTHORIZED,
                 "unauthenticated",
                 "request has no authenticated caller identity",
             )
         return
     if owner is not None and owner != principal.tenant_id:
-        raise _RequestError(
+        raise RequestError(
             HTTP_FORBIDDEN,
             "forbidden",
             "caller is not allowed to access this session",
@@ -395,13 +279,16 @@ def _resolved_principal(runtime: Runtime, event: object, *, proxy: bool) -> Prin
     return runtime.principal_resolver.resolve(cast("Mapping[str, object]", event))
 
 
-def _stamp_request_id(drive_input: Input, request_id: str | None) -> Input:
-    """Forward the envelope request id into UserMessage.message_id for redelivery dedupe."""
-    if request_id is None or not isinstance(drive_input, UserMessage):
+def _stamp_message_id(drive_input: Input, request_id: str | None) -> Input:
+    """Give a UserMessage the id its redeliveries are recognised by.
+
+    The envelope request id wins over the message's own; a message with neither gets a
+    generated one, so that this host can redeliver it itself (op=recover).
+    """
+    if not isinstance(drive_input, UserMessage):
         return drive_input
-    if "message_id" not in type(drive_input).model_fields:
-        return drive_input
-    return drive_input.model_copy(update={"message_id": request_id})
+    message_id = request_id or drive_input.message_id or f"message-{uuid.uuid4().hex}"
+    return drive_input.model_copy(update={"message_id": message_id})
 
 
 def _authorize_drive_input(  # noqa: PLR0913  # session, input, caller, trust mode
@@ -414,10 +301,10 @@ def _authorize_drive_input(  # noqa: PLR0913  # session, input, caller, trust mo
     request_id: str | None = None,
 ) -> Input:
     """Bind a drive Input to the authenticated caller and enforce tenant isolation."""
-    drive_input = _stamp_request_id(drive_input, request_id)
+    drive_input = _stamp_message_id(drive_input, request_id)
     if proxy and not runtime.trust_body_principal:
         if resolved is None and isinstance(drive_input, (UserMessage, ApprovalDecision)):
-            raise _RequestError(
+            raise RequestError(
                 HTTP_UNAUTHORIZED,
                 "unauthenticated",
                 "request has no authenticated caller identity",
@@ -463,7 +350,7 @@ def _create_session(
     try:
         token = runtime.journal.acquire_lease(session_id, 5.0, runtime.clock.now())
     except LeaseError as exc:
-        raise _RequestError(
+        raise RequestError(
             HTTP_CONFLICT,
             "session_busy",
             str(exc),
@@ -492,7 +379,7 @@ def _fork_session(
     try:
         runtime.journal.fork(event.source_session_id, event.at_offset, event.new_session_id)
     except ConflictError as exc:
-        raise _RequestError(HTTP_CONFLICT, "conflict", str(exc)) from exc
+        raise RequestError(HTTP_CONFLICT, "conflict", str(exc)) from exc
     return HTTP_OK, {
         "ok": True,
         "op": "fork",
@@ -500,6 +387,58 @@ def _fork_session(
         "new_session_id": event.new_session_id,
         "at_offset": event.at_offset,
     }
+
+
+def _recover(
+    runtime: Runtime,
+    event: RecoverEvent,
+    context: object,
+) -> tuple[int, dict[str, object]]:
+    """Redeliver the latest message: resume a dead run or arm its park again."""
+    drive_input = recovery_input(runtime.journal, event.session_id)
+    if drive_input is None:
+        return HTTP_OK, {
+            "ok": True,
+            "op": "recover",
+            "session_id": event.session_id,
+            "outcome": NoOp(session_id=event.session_id, reason="idle").model_dump(mode="json"),
+            "stream": _stream_page_dict(runtime, event.session_id, event.stream_offset),
+        }
+    return _drive_and_page(
+        runtime,
+        op="recover",
+        session_id=event.session_id,
+        drive_input=drive_input,
+        stream_offset=event.stream_offset,
+        budget=event.budget,
+        context=context,
+    )
+
+
+def _cancel(
+    runtime: Runtime,
+    event: CancelEvent,
+    context: object,
+    *,
+    resolved: Principal | None,
+) -> tuple[int, dict[str, object]]:
+    """Flag the run, then deliver the cancel input; a busy session is still accepted."""
+    runtime.journal.request_cancel(event.session_id, event.run_id)
+    status, payload = _drive_and_page(
+        runtime,
+        op="cancel",
+        session_id=event.session_id,
+        drive_input=Cancel(run_id=event.run_id, principal=resolved),
+        stream_offset=event.stream_offset,
+        budget=event.budget,
+        context=context,
+    )
+    if status == HTTP_CONFLICT:
+        # The flag stops the invocation holding the session; deliver again to be sure.
+        payload = {**payload, "ok": True, "status": HTTP_ACCEPTED, "op": "cancel"}
+        payload.pop("error")
+        return HTTP_ACCEPTED, payload
+    return status, payload
 
 
 def _execute_operation(
@@ -541,6 +480,13 @@ def _execute_operation(
             budget=envelope.budget,
             context=context,
         )
+    if isinstance(envelope, (RecoverEvent, CancelEvent)):
+        _check_tenant(runtime, envelope.session_id, resolved, proxy=proxy)
+        return (
+            _recover(runtime, envelope, context)
+            if isinstance(envelope, RecoverEvent)
+            else _cancel(runtime, envelope, context, resolved=resolved)
+        )
     if isinstance(envelope, ReadStreamEvent):
         _check_tenant(runtime, envelope.session_id, resolved, proxy=proxy)
         return HTTP_OK, {
@@ -576,10 +522,10 @@ def _process(
 ) -> tuple[int, dict[str, object]]:
     """Validate and execute one event, mapping every failure to a response."""
     try:
-        envelope = _extract_envelope(event, proxy=proxy)
+        envelope = extract_envelope(event, proxy=proxy)
         return _execute_operation(rt, envelope, context, event=event, proxy=proxy)
-    except _RequestError as exc:
-        payload = _error_payload(exc.status, exc.code, exc.message, exc.details)
+    except RequestError as exc:
+        payload = error_payload(exc.status, exc.code, exc.message, exc.details)
         if exc.retryable:
             payload["retryable"] = True
             payload["retry_after_ms"] = (
@@ -588,7 +534,7 @@ def _process(
         return exc.status, payload
     except JournalIntegrityError as exc:
         logger.exception("journal integrity violation")
-        return HTTP_INTERNAL, _error_payload(HTTP_INTERNAL, exc.code, str(exc))
+        return HTTP_INTERNAL, error_payload(HTTP_INTERNAL, exc.code, str(exc))
     except Exception as exc:  # the handler must never crash the invocation
         if _is_retryable_store_error(exc):
             logger.warning("transient store error while processing iris event: %s", exc)
@@ -600,7 +546,7 @@ def _process(
                 "storage is temporarily unavailable; retry the request",
             )
         logger.exception("unhandled error while processing iris event")
-        return HTTP_INTERNAL, _error_payload(HTTP_INTERNAL, "internal_error", str(exc))
+        return HTTP_INTERNAL, error_payload(HTTP_INTERNAL, "internal_error", str(exc))
 
 
 def handler(event: object, context: object, *, runtime: Runtime | None = None) -> dict[str, object]:
@@ -615,13 +561,13 @@ def handler(event: object, context: object, *, runtime: Runtime | None = None) -
         A JSON-serializable response dict. Proxy events get an HTTP proxy response
         with statusCode/headers/body; plain invocations get the payload dict directly.
     """
-    proxy = _is_proxy_event(event)
+    proxy = is_proxy_event(event)
     try:
         rt = runtime if runtime is not None else get_runtime()
     except Exception as exc:
         logger.exception("iris runtime initialization failed")
         status = HTTP_INTERNAL
-        payload = _error_payload(status, "configuration_error", str(exc))
+        payload = error_payload(status, "configuration_error", str(exc))
     else:
         status, payload = _process(rt, event, context, proxy=proxy)
     if proxy:
@@ -634,7 +580,7 @@ def handler(event: object, context: object, *, runtime: Runtime | None = None) -
 
 
 def _needs_redelivery(response: dict[str, object]) -> bool:
-    """True when a wake was not finished: busy, failed, or its next wake is unarmed."""
+    """True when a wake or recovery was not finished: busy, failed, or a wake unarmed."""
     status = response.get("status")
     if response.get("retryable") is True:
         return True
@@ -647,12 +593,13 @@ def _needs_redelivery(response: dict[str, object]) -> bool:
 def entrypoint(
     event: object, context: object, *, runtime: Runtime | None = None
 ) -> dict[str, object]:
-    """Deployed Lambda function: handler() plus the wake redelivery contract.
+    """Deployed Lambda function: handler() plus the redelivery contract of its timers.
 
-    Wakes are asynchronous invocations, so a returned error would count as delivered.
-    Only direct op=wake events are affected; every other response passes through,
-    including retryable ones: direct and proxy callers of the other ops read
-    `retryable` and redeliver themselves, and raising would discard their outcome.
+    Wakes and recoveries are asynchronous invocations, so a returned error would count
+    as delivered. Only direct op=wake and op=recover events are affected; every other
+    response passes through, including retryable ones: direct and proxy callers of the
+    other ops read `retryable` and redeliver themselves, and raising would discard their
+    outcome.
 
     Args:
         event: Plain iris envelope dict or proxy event.
@@ -663,12 +610,16 @@ def entrypoint(
         The handler() response.
 
     Raises:
-        WakeRetryError: A direct wake invocation was busy, hit a server-side error or
-            could not schedule the wake of an active park.
+        WakeRetryError: A direct wake or recover invocation was busy, hit a server-side
+            error or could not schedule the wake of an active park.
     """
     response = handler(event, context, runtime=runtime)
-    wake = isinstance(event, dict) and event.get("op") == "wake" and not _is_proxy_event(event)
-    if wake and _needs_redelivery(response):
+    timer = (
+        isinstance(event, dict)
+        and cast("dict[str, object]", event).get("op") in ("wake", "recover")
+        and not is_proxy_event(event)
+    )
+    if timer and _needs_redelivery(response):
         raise WakeRetryError(json.dumps(response, separators=(",", ":")))
     return response
 

@@ -3,7 +3,7 @@
 This directory is the Python implementation of the language-agnostic iris spec in
 [`../../spec/`](../../spec/). Run every command below from `examples/iris-py/`.
 
-> **Status: beta, v0.2.0.** 1053 tests pass, including every conformance vector in `../../spec/conformance/`.
+> **Status: beta, v0.3.0.** 1152 tests pass, including every conformance vector in `../../spec/conformance/`.
 
 What iris is and why it is built this way: [the root README](../../README.md) and
 [DECISIONS.md](../../DECISIONS.md). This implementation uses Pydantic v2 models for
@@ -22,7 +22,7 @@ format for model calls, and AWS Lambda as the host.
 ```text
                          ┌──────────────────────────── AWS Lambda (iris container) ───────────────────────────┐
   HTTP (IAM Function URL)│  handler(event, context)                                                              │
-  plain invoke envelope  │    └─ Pydantic envelope (drive | read_stream | wake | create_session | fork)          │
+  plain invoke envelope  │    └─ Pydantic envelope (drive|read_stream|wake|recover|cancel|create_session|fork) │
   or API GW proxy event ─┼──▶   └─ deadline_at = context.remaining_time - margin                               │
                          │        └─ runtime.py (single composition root, one module-level Runtime per warm box) │
                          │             ├─ journal/stream ──▶ RDS Proxy ──▶ Postgres (RDS)                         │
@@ -34,7 +34,7 @@ format for model calls, and AWS Lambda as the host.
                          │        └─ drive() ──▶ Outcome JSON + next client stream page                           │
                          └───────────────────────────────────────────────────────────────────────────────────────┘
                                        │                                   ▲
-                                       │ Outbox stream (read_stream)       │ wake at wake_at (ResumeDelay)
+                                       │ Outbox stream (read_stream)       │ op=wake at wake_at, op=recover
                                        ▼                                   │
                                   Clients / UI                     EventBridge Scheduler
 ```
@@ -142,14 +142,44 @@ curl -s "$URL" -H 'content-type: application/json' -d '{
 }'
 ```
 
-In the local RIE container `IRIS_SCHEDULER_MODE=recording` records scheduled wakes instead of
-calling EventBridge; the response includes `wake_scheduled: true` and the handle can be invoked
-with `op: wake` (or `ResumeDelay`). In AWS the runtime uses EventBridge Scheduler to invoke the
-same Lambda with `{"op":"wake","session_id":...,"wake_id":...}` at `wake_at`.
-The deployed function is `handler.entrypoint`: a wake it could not process (session busy,
-transient or server error) fails the invocation, so Lambda retries it and then dead-letters it.
-A deadline pause is scheduled the same way, a few seconds out; redelivering the message (same
-`request_id`) also resumes it, and whichever arrives second is a `noop`.
+In the local RIE container `IRIS_SCHEDULER_MODE=recording` records scheduled wakes and recoveries
+instead of calling EventBridge; the response includes `wake_scheduled: true` and the handle can be
+invoked with `op: wake` (or `ResumeDelay`). In AWS the runtime uses EventBridge Scheduler to invoke
+the same Lambda.
+
+### Progress without the client
+
+Every accepted run and park moves on without further client input (SPEC §3.6):
+
+- **Parks** get `{"op":"wake","session_id":...,"wake_id":...}`: a delay park at `wake_at`, an
+  approval park at `expires_at`, a deadline pause a few seconds out. A `noop` that reports an active
+  park arms it again.
+- **Dead invocations.** Before a `drive`, `create_session` (with input) or `cancel` is driven, the
+  host schedules `{"op":"recover","session_id":...}` for a few seconds after the lease expires. It
+  redelivers the latest message's id: a dead run resumes, a park whose wake was never armed is
+  armed, and otherwise it is a `noop`. If the recovery cannot be scheduled, nothing is driven and
+  the request fails with a retryable 503 (`scheduler_unavailable`). Every client request therefore
+  creates one schedule. A message sent without any id is given one.
+
+The deployed function is `handler.entrypoint`: a `wake` or `recover` it could not process (session
+busy, transient or server error) fails the invocation, so Lambda retries it and then dead-letters
+it.
+
+### Streaming, interrupt and large values
+
+- **Live text.** The OpenRouter client streams: reply text is committed to the client stream as it
+  arrives (first piece at once, then at most about every 0.2 s; constructor setting
+  `commit_interval_s`). Poll `read_stream` to show it. Once text was handed over, the client does
+  not retry the call by itself.
+- **Interrupt.** `op: cancel` sets the run's cancel flag (`Journal.request_cancel`, which needs no
+  lease; Postgres keeps it in the `cancel_requests` table) and then delivers `cancel`. A running
+  invocation sees the flag, stops the model call and ends the run as cancelled. If the session is
+  busy the response is 202 with `retryable: true`: the flag is set, and delivering the same request
+  again confirms the run ended.
+- **Large values.** `DriveDeps.inline_limit_bytes` (default 262144) is the size above which tool
+  results and sandbox snapshots are stored in the `ArtifactStore` instead of the journal;
+  `DriveDeps.max_snapshot_bytes` (default none) fails a run whose snapshot is larger. The Lambda
+  host uses both defaults.
 
 ### Lambda event envelope
 
@@ -158,9 +188,11 @@ tagged union on `op`:
 
 | `op` | Fields | Behaviour |
 |---|---|---|
-| `drive` | `session_id, input: Input, stream_offset=0, budget?` | One `drive()` step; returns outcome + stream page |
+| `drive` | `session_id, input: Input, stream_offset=0, budget?, request_id?` | One `drive()` step; returns outcome + stream page |
 | `read_stream` | `session_id, offset=0` | One client stream page |
 | `wake` | `session_id, wake_id, stream_offset=0` | Maps to `ResumeDelay(wake_id)` |
+| `recover` | `session_id, stream_offset=0` | Sent by the scheduler; redelivers the latest message |
+| `cancel` | `session_id, run_id, stream_offset=0` | Flags the run, then drives `Cancel(run_id)` |
 | `create_session` | `session_id?, input?, stream_offset=0` | Allocate/ensure a session id; drives `input` when provided |
 | `fork` | `source_session_id, at_offset, new_session_id` | Journal fork without copying rows |
 
@@ -178,18 +210,19 @@ at this boundary (bounded length, conservative charset, no NUL/control character
   can be resolved the request is rejected (401) instead of trusting the body. The dev-only flag
   `IRIS_TRUST_BODY_PRINCIPAL=1` opts back into body principals for mock/local runs and must never be
   enabled in production. IAM callers not listed in `IRIS_PRINCIPAL_MAP` fail closed.
-- **Direct invokes.** These are trusted internal callers (EventBridge Scheduler wakes, a chat
+- **Direct invokes.** These are trusted internal callers (EventBridge Scheduler wakes and
+  recoveries, a chat
   platform backend) and may carry `principal`/`approver` in the envelope body. Do not expose a
   direct-invoke path to end users.
 - **Tenant isolation.** A session belongs to the tenant on its first `user.message`
-  (`session.created`). `drive`, `read_stream`, `fork` and `wake` reject a caller from another tenant
+  (`session.created`). `drive`, `read_stream`, `fork`, `wake`, `recover` and `cancel` reject a caller from another tenant
   (403); approvals require the approver's `required_scope` **and** the same tenant. Unknown/empty
   sessions have no owner yet, so a first message establishes it.
 - **Redelivery.** The envelope accepts an optional `request_id`; it is forwarded into
   `UserMessage.message_id`, so at-least-once Lambda redelivery is deduplicated. Callers that need
-  this MUST supply one: a message without it always starts a new run.
+  this MUST supply one: a message without it gets a generated id and always starts a new run.
 - **Overload is retryable.** Connection exhaustion, broken connections and transient store errors
-  return HTTP 503 (plain: `{"ok":false,"status":503,"retryable":true,"retry_after_ms":...}`); a held
+  and a recovery that cannot be scheduled return HTTP 503 (plain: `{"ok":false,"status":503,"retryable":true,"retry_after_ms":...}`); a held
   session lease returns 409 with the same retry hint. The warm DB connection is discarded so the
   next invocation reconnects.
 
@@ -227,8 +260,8 @@ autocommit + no prepared statements + no session state for RDS Proxy compatibili
 [infra/template.yaml](infra/template.yaml) is an AWS SAM template containing the Lambda container
 function (memory/timeout parameters, private subnets), Function URL with IAM auth, RDS Postgres in
 private subnets (optional Aurora Serverless v2), RDS Proxy, Secrets Manager secret, security
-groups, S3 artifacts bucket, EventBridge Scheduler schedule group, and roles/permissions for wake
-invokes. Parameters cover VPC id, private subnets, image URI, sizes and model settings.
+groups, S3 artifacts bucket, EventBridge Scheduler schedule group, and roles/permissions for wake and
+recovery invokes. Parameters cover VPC id, private subnets, image URI, sizes and model settings.
 
 Validate without deploying:
 
@@ -252,7 +285,8 @@ Choices specific to this implementation (the spec does not require them):
 - **Wakes on AWS.** Every `schedule_wake` creates a new EventBridge schedule (wake id digest plus
   a random suffix), so an already-fired schedule never counts as armed. A failed schedule adds
   `retryable: true` to an otherwise successful response; a direct `op=wake` that could not finish
-  raises `WakeRetryError` so Lambda retries it and then dead-letters it.
+  raises `WakeRetryError` so Lambda retries it and then dead-letters it. Recoveries use the same
+  schedule group, role and dead-letter queue, and `op=recover` is retried the same way.
 - **Lambda timeout is capped at 70 s** in `infra/template.yaml`, so that Lambda's two async
   retries of a failed wake (about 180 s in total) outlast the wake's lease. Longer turns pause at
   the deadline and continue.

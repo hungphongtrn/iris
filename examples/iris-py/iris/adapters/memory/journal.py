@@ -44,6 +44,8 @@ class _Session:
         self.lease_seq = 0
         self.idempotency: dict[str, tuple[str, AppendResult]] = {}
         self.stream: list[ClientStreamEvent] = []
+        self.cancels: set[str] = set()
+        """Run ids whose cancel flag is set; a fork starts with none."""
 
 
 class InMemoryJournal(Journal):
@@ -180,6 +182,21 @@ class InMemoryJournal(Journal):
             self._check_lease(session, lease_token)
             session.lease_token = None
             session.lease_expires = None
+
+    @override
+    def request_cancel(self, session_id: str, run_id: str) -> None:
+        """Set a run's cancel flag, without a lease; an unknown session is left alone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                session.cancels.add(run_id)
+
+    @override
+    def cancel_requested(self, session_id: str, run_id: str) -> bool:
+        """True when the run's cancel flag is set."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            return session is not None and run_id in session.cancels
 
     @override
     def fork(self, source_session_id: str, at_offset: int, new_session_id: str) -> None:

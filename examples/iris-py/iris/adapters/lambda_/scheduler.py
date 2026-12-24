@@ -10,6 +10,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, cast
 
+from iris.core.protocols import Scheduler
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -25,6 +27,13 @@ DELIVERY_RETRY_POLICY = {"MaximumRetryAttempts": 10, "MaximumEventAgeInSeconds":
 """Bound on Scheduler's own redelivery when it cannot hand the wake to Lambda."""
 
 
+class HostScheduler(Scheduler, Protocol):
+    """The core's wake scheduler plus this host's own recovery timer (SPEC §3.6)."""
+
+    def schedule_recovery(self, session_id: str, at: str) -> None:
+        """Schedule an op=recover invocation at RFC 3339 UTC time `at`."""
+
+
 class RecordingScheduler:
     """Local scheduler that records wakes instead of arming timers.
 
@@ -32,13 +41,19 @@ class RecordingScheduler:
     """
 
     def __init__(self) -> None:
-        """Create an empty wake list."""
+        """Create empty wake and recovery lists."""
         self.wakes: list[tuple[str, str, str]] = []
+        self.recoveries: list[tuple[str, str]] = []
 
     def schedule_wake(self, session_id: str, wake_id: str, wake_at: str) -> None:
         """Record one wake request and log it."""
         self.wakes.append((session_id, wake_id, wake_at))
         logger.info("scheduled wake session=%s wake_id=%s wake_at=%s", session_id, wake_id, wake_at)
+
+    def schedule_recovery(self, session_id: str, at: str) -> None:
+        """Record one recovery request and log it."""
+        self.recoveries.append((session_id, at))
+        logger.info("scheduled recovery session=%s at=%s", session_id, at)
 
 
 class SchedulerClient(Protocol):
@@ -99,10 +114,11 @@ def schedule_name(wake_id: str, attempt: str) -> str:
 
 
 class EventBridgeScheduler:
-    """Scheduler port that creates one-time EventBridge Scheduler wake invokes.
+    """Scheduler port that creates one-time EventBridge Scheduler invokes.
 
     Each wake creates a schedule targeting the iris Lambda with input
-    `{"op":"wake","session_id":...,"wake_id":...}`, deletes itself after completion and
+    `{"op":"wake","session_id":...,"wake_id":...}` (a recovery:
+    `{"op":"recover","session_id":...}`), deletes itself after completion and
     has a flexible time window of OFF (exact firing at `wake_at`). boto3 is imported
     lazily so local/test code without the aws extra can still import this module.
     """
@@ -145,11 +161,14 @@ class EventBridgeScheduler:
         only afterwards, so finding one with the same name would not prove the park is
         still armed. Extra wakes are harmless: the core fences them by wake_id.
         """
-        payload = json.dumps(
-            {"op": "wake", "session_id": session_id, "wake_id": wake_id},
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+        self._create(wake_id, {"op": "wake", "session_id": session_id, "wake_id": wake_id}, wake_at)
+
+    def schedule_recovery(self, session_id: str, at: str) -> None:
+        """Create a one-time self-deleting schedule that invokes op=recover at `at`."""
+        self._create(f"recover:{session_id}", {"op": "recover", "session_id": session_id}, at)
+
+    def _create(self, key: str, event: dict[str, str], at: str) -> None:
+        payload = json.dumps(event, separators=(",", ":"), sort_keys=True)
         target: dict[str, object] = {
             "Arn": self._target_arn,
             "RoleArn": self._role_arn,
@@ -160,9 +179,9 @@ class EventBridgeScheduler:
             target["DeadLetterConfig"] = {"Arn": self._dead_letter_arn}
         client = self._client_or_load()
         client.create_schedule(
-            Name=schedule_name(wake_id, uuid.uuid4().hex[:ATTEMPT_LENGTH]),
+            Name=schedule_name(key, uuid.uuid4().hex[:ATTEMPT_LENGTH]),
             GroupName=self._group_name,
-            ScheduleExpression=schedule_expression(wake_at),
+            ScheduleExpression=schedule_expression(at),
             FlexibleTimeWindow={"Mode": "OFF"},
             ActionAfterCompletion="DELETE",
             Target=target,
@@ -171,6 +190,7 @@ class EventBridgeScheduler:
 
 __all__ = [
     "EventBridgeScheduler",
+    "HostScheduler",
     "RecordingScheduler",
     "SchedulerClient",
     "schedule_expression",

@@ -7,6 +7,8 @@ one tagged union discriminated on `op`:
   - read_stream:    read one client stream page
   - wake:           EventBridge Scheduler wake invoke (maps to ResumeDelay)
   - create_session: allocate/ensure a session id (optionally drive an input)
+  - recover:        EventBridge Scheduler invoke after an invocation that may have died
+  - cancel:         interrupt one run: set its flag, then drive the cancel input
   - fork:           branch a session at an offset without copying records
 
 Every identifier is validated at this boundary: opaque ids use a conservative
@@ -72,7 +74,7 @@ class _IdentifiedEnvelope(IrisModel):
     @model_validator(mode="after")
     def _validate_identifiers(self) -> Self:
         """Reject NUL/control characters, bad charsets and overlong identifiers."""
-        for name in ("session_id", "source_session_id", "new_session_id", "wake_id"):
+        for name in ("session_id", "source_session_id", "new_session_id", "wake_id", "run_id"):
             value = getattr(self, name, None)
             if isinstance(value, str):
                 _require_pattern(value, SESSION_ID_PATTERN, name)
@@ -110,6 +112,25 @@ class WakeEvent(_IdentifiedEnvelope):
     budget: ExecBudget | None = None
 
 
+class RecoverEvent(_IdentifiedEnvelope):
+    """Host recovery invocation: redeliver the session's latest message."""
+
+    op: Literal["recover"] = "recover"
+    session_id: SessionId
+    stream_offset: int = Field(default=0, ge=0)
+    budget: ExecBudget | None = None
+
+
+class CancelEvent(_IdentifiedEnvelope):
+    """Interrupt the run `run_id`, whether or not another invocation is driving it."""
+
+    op: Literal["cancel"] = "cancel"
+    session_id: SessionId
+    run_id: OpaqueId
+    stream_offset: int = Field(default=0, ge=0)
+    budget: ExecBudget | None = None
+
+
 class CreateSessionEvent(_IdentifiedEnvelope):
     """Allocate or ensure a session id; optionally drive an initial Input."""
 
@@ -130,7 +151,13 @@ class ForkEvent(_IdentifiedEnvelope):
 
 
 type LambdaEvent = Annotated[
-    DriveEvent | ReadStreamEvent | WakeEvent | CreateSessionEvent | ForkEvent,
+    DriveEvent
+    | ReadStreamEvent
+    | WakeEvent
+    | RecoverEvent
+    | CancelEvent
+    | CreateSessionEvent
+    | ForkEvent,
     Field(discriminator="op"),
 ]
 """Tagged union of every accepted Lambda operation envelope."""
@@ -160,11 +187,13 @@ __all__ = [
     "OPAQUE_ID_PATTERN",
     "PRINCIPAL_ID_PATTERN",
     "SESSION_ID_PATTERN",
+    "CancelEvent",
     "CreateSessionEvent",
     "DriveEvent",
     "ForkEvent",
     "LambdaEvent",
     "ReadStreamEvent",
+    "RecoverEvent",
     "WakeEvent",
     "parse_envelope",
 ]
