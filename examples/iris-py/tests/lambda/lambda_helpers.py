@@ -30,11 +30,11 @@ if TYPE_CHECKING:
 
     from examples.sap_agent.backend import SapBackend
     from iris.adapters.lambda_.principal import PrincipalResolver
+    from iris.adapters.lambda_.scheduler import HostScheduler
     from iris.adapters.memory.model import Step
     from iris.core.protocols import (
         ArtifactStore,
         ModelClient,
-        Scheduler,
         ToolRegistry,
     )
     from iris.core.types import Input
@@ -100,7 +100,7 @@ def make_memory_runtime(  # noqa: PLR0913  # test factory with keyword-only opti
     clock: FixedClock | None = None,
     env: Mapping[str, str] | None = None,
     model: ModelClient | None = None,
-    scheduler: Scheduler | None = None,
+    scheduler: HostScheduler | None = None,
     artifacts: ArtifactStore | None = None,
     registry: ToolRegistry | None = None,
     backend: SapBackend | None = None,

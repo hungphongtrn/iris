@@ -19,15 +19,15 @@ All paths are under `iris/core/`.
 | §3 traits | `protocols.py` (one `Protocol` per trait) |
 | §4 canonical JSON, hashing | `canonical.py` (`canonical_json`, `sha256_hex`, `args_hash`) |
 | §5.1 entry, lease, rehydration | `loop.py`: `drive`, `_drive_locked`, `_StateTracker` |
-| §5.2 input dispatch | `loop.py`: `_dispatch_input`, `_on_user_message`, `_on_duplicate_message`, `_on_cancel`; `_fork_refusal`, `_close_inherited_run` (§5.8 fork) |
-| §5.3 run loop, steps A/B/C | `loop.py`: `_run_loop`, `_pre_checks`, `_runtime_update`, `_llm_turn`, `_commit_model_result`, `_execute_pass`, `_on_completed`; `manifest.py` |
+| §5.2 input dispatch | `loop.py`: `_dispatch_input`, `_on_user_message`, `_on_duplicate_message`, `_on_cancel`; `interrupt.py` (what ending a run early appends); `_fork_refusal`, `_close_inherited_run` (§5.8 fork) |
+| §5.3 run loop, steps A/B/C | `loop.py`: `_run_loop`, `_pre_checks`, `_runtime_update`, `_llm_turn`, `_commit_model_result`, `_execute_pass`, `_on_completed`; `generation.py` (model hooks, live text, cancel flag); `manifest.py` |
 | §5.4 `tools.call` step resolution | `bridge.py`: `JournalBridge._tool_call`, `_resolve_fresh`, `_resolve_parked`, `_answer_without_dispatch`, `_dispatch`, `_record_result` |
 | §5.5 replay rules | `bridge.py`: `_replay_completed`, `_replay_pending`, `_replay_interrupted`, `_unconfirm`; `loop.py`: `_unconfirm_in_flight` |
 | §5.6 handling `AbortPassError` | `loop.py`: `_handle_abort` |
 | §5.7 parking, approval, wake fencing | `loop.py`: `_park_approval`, `_park_delay`, `_rearm_park`, `_on_approval`, `_approval_forbidden`, `_on_resume_delay`, `_resume_park`, `_recover_wake`; `bridge.py`: `_resolve_parked`, `_record_pending` |
 | §5.8 compaction | `loop.py`: `_maybe_compact`, `compaction_allowed` (the boundary every compactor must check); `projection.py`: `reconstruct_request_messages` |
 | §5.9 projection to wire messages | `projection.py`: `project_to_messages` |
-| §5.10 artifacts, output cap | `loop.py`: `_append_capped`; `bridge.py`: `_read_artifact` |
+| §5.10 artifacts, output cap, spilled values | `spill.py`; `loop.py`: `_append_capped`; `bridge.py`: `_read_artifact` |
 | §5.11 lease, CAS | `loop.py`: `drive` (error mapping); `errors.py` |
 | §5.12 client stream | events are appended together with records through `SessionLog.append` |
 | §5.13 journal semantics | contract in `protocols.py:Journal`; reference in `iris/adapters/memory/journal.py` |
@@ -134,21 +134,22 @@ Reference-only, to be replaced by your own host:
 | `iris/adapters/monty/` | The `Sandbox` for the Python script language. A port needs its own script engine, or a fake like the in-memory one. |
 | `iris/adapters/openrouter/` | One `ModelClient`. |
 | `iris/adapters/artifacts/` | Local-disk and object-store `ArtifactStore`s. |
-| `iris/adapters/lambda_/` | The serverless host: envelope parsing, wake scheduling, deadlines. The host liveness obligations in SPEC §3.6 are yours to meet. |
+| `iris/adapters/lambda_/` | The serverless host: envelope parsing, deadlines, and `liveness.py` (wakes, recovery, redelivery). The host liveness obligations in SPEC §3.6 are yours to meet; `host.json` checks them. |
 
 ## 6. Running the conformance suites
 
 The suites in [`../../spec/conformance/`](../../spec/conformance/) are language-neutral JSON; their
 format and the runner contract are in
 [`spec/conformance/README.md`](../../spec/conformance/README.md). The Python runners are
-`tests/conformance/test_vectors.py` and `tests/conformance/test_schema_constraints.py`:
+`tests/conformance/test_vectors.py`, `test_schema_constraints.py` and `test_host_vectors.py`:
 
 ```bash
 uv run pytest tests/conformance -q
 ```
 
 `canonical.json` covers canonical JSON and hashing; `schema_cases.json` covers validation and
-sanitizing; `vectors.json` drives `drive()` scenarios against memory adapters. Run them early:
+sanitizing; `vectors.json` drives `drive()` scenarios against memory adapters;
+`host.json` drives the host with a fake clock and no client input. Run them early:
 canonical JSON first, then the data model, then `drive()`.
 
 `tests/core/` holds the finer behavioural tests (`test_parking.py`, `test_wake_recovery.py`,

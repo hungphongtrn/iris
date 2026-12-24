@@ -49,6 +49,8 @@ _OPS = {
     "read_from_latest_compaction",
     "fork",
     "advance_clock",
+    "request_cancel",
+    "cancel_requested",
 }
 
 
@@ -159,6 +161,13 @@ class _Run:
         self.journal.fork(
             self.sid(step["source"]), step["at_offset"], self.sid(step["new_session"])
         )
+
+    def _op_request_cancel(self, step: dict[str, Any]) -> None:
+        self.journal.request_cancel(self.sid(step["session"]), step["run_id"])
+
+    def _op_cancel_requested(self, step: dict[str, Any]) -> object:
+        requested = self.journal.cancel_requested(self.sid(step["session"]), step["run_id"])
+        return {"requested": requested}
 
     def _op_advance_clock(self, step: dict[str, Any]) -> None:
         self.clock.advance(step["seconds"])

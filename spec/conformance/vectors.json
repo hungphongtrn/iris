@@ -54,6 +54,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "tool.started",
             "tool.completed",
             "text.delta",
@@ -396,6 +397,7 @@
             "turn.parked"
           ],
           "expect_stream": [
+            "turn.started",
             "tool.parked",
             "approval.requested",
             "turn.parked"
@@ -533,6 +535,7 @@
           },
           "expect_records": [
             "approval.superseded",
+            "execute.result",
             "user.message",
             "llm.request",
             "llm.response",
@@ -540,6 +543,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "text.delta",
             "turn.done"
           ],
@@ -610,6 +614,7 @@
             "turn.parked"
           ],
           "expect_stream": [
+            "turn.started",
             "tool.started",
             "turn.parked"
           ],
@@ -772,6 +777,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "tool.started",
             "tool.completed",
             "turn.done"
@@ -846,6 +852,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "generation.aborted",
             "generation.aborted",
             "tool.started",
@@ -882,6 +889,7 @@
             "turn.paused"
           ],
           "expect_stream": [
+            "turn.started",
             "turn.parked"
           ]
         },
@@ -950,6 +958,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "text.delta",
             "turn.done"
           ]
@@ -1011,6 +1020,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "tool.started",
             "tool.completed",
             "text.delta",
@@ -1103,6 +1113,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "generation.aborted",
             "text.delta",
             "turn.done"
@@ -1202,6 +1213,7 @@
           "expect_records": [
             "cancel.requested",
             "approval.superseded",
+            "execute.result",
             "turn.done"
           ],
           "expect_stream": [
@@ -4326,6 +4338,7 @@
           "expect_stream": [
             "tool.completed",
             "turn.failed",
+            "turn.started",
             "text.delta",
             "turn.done"
           ],
@@ -4508,6 +4521,7 @@
           },
           "expect_records": [
             "step.unconfirmed",
+            "execute.result",
             "user.message",
             "llm.request",
             "llm.response",
@@ -4516,6 +4530,7 @@
           ],
           "expect_stream": [
             "tool.completed",
+            "turn.started",
             "text.delta",
             "turn.done"
           ],
@@ -4542,7 +4557,7 @@
             },
             {
               "role": "tool",
-              "content": "{\"correlation_id\":\"run-1.t0.c0\",\"reconcile_note\":\"check status\",\"status\":\"unconfirmed\",\"verify_with\":\"writer_status\"}",
+              "content": "{\"completed_calls\":[],\"status\":\"superseded\",\"unconfirmed\":[{\"correlation_id\":\"run-1.t0.c0\",\"reconcile_note\":\"check status\",\"status\":\"unconfirmed\",\"verify_with\":\"writer_status\"}]}",
               "tool_call_id": "tc0000000"
             },
             {
@@ -4620,6 +4635,7 @@
           "expect_records": [
             "cancel.requested",
             "step.unconfirmed",
+            "execute.result",
             "turn.done"
           ],
           "expect_stream": [
@@ -4649,7 +4665,7 @@
             },
             {
               "role": "tool",
-              "content": "{\"correlation_id\":\"run-1.t0.c0\",\"reconcile_note\":\"check status\",\"status\":\"unconfirmed\",\"verify_with\":\"writer_status\"}",
+              "content": "{\"completed_calls\":[],\"status\":\"cancelled\",\"unconfirmed\":[{\"correlation_id\":\"run-1.t0.c0\",\"reconcile_note\":\"check status\",\"status\":\"unconfirmed\",\"verify_with\":\"writer_status\"}]}",
               "tool_call_id": "tc0000000"
             }
           ]
@@ -4923,6 +4939,7 @@
           },
           "expect_records": [
             "step.unconfirmed",
+            "execute.result",
             "user.message",
             "llm.request",
             "llm.response",
@@ -4931,6 +4948,7 @@
           ],
           "expect_stream": [
             "tool.completed",
+            "turn.started",
             "text.delta",
             "turn.done"
           ],
@@ -5429,6 +5447,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "text.delta",
             "turn.done"
           ],
@@ -5605,6 +5624,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "text.delta",
             "turn.done"
           ],
@@ -6564,6 +6584,7 @@
             "turn.parked"
           ],
           "expect_stream": [
+            "turn.started",
             "tool.parked",
             "approval.requested",
             "turn.parked"
@@ -7372,7 +7393,7 @@
             },
             {
               "role": "tool",
-              "content": "{\"status\":\"interrupted\"}",
+              "content": "{\"completed_calls\":[],\"status\":\"superseded\"}",
               "tool_call_id": "tc0000000"
             },
             {
@@ -7452,7 +7473,7 @@
             },
             {
               "role": "tool",
-              "content": "{\"status\":\"interrupted\"}",
+              "content": "{\"completed_calls\":[],\"status\":\"cancelled\"}",
               "tool_call_id": "tc0000000"
             }
           ]
@@ -7489,7 +7510,7 @@
             },
             {
               "role": "tool",
-              "content": "{\"status\":\"interrupted\"}",
+              "content": "{\"completed_calls\":[],\"status\":\"cancelled\"}",
               "tool_call_id": "tc0000000"
             },
             {
@@ -7577,7 +7598,7 @@
             },
             {
               "role": "tool",
-              "content": "{\"status\":\"superseded\"}",
+              "content": "{\"completed_calls\":[],\"status\":\"superseded\"}",
               "tool_call_id": "tc0000000"
             },
             {
@@ -7740,6 +7761,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "tool.started",
             "tool.completed",
             "text.delta",
@@ -7763,6 +7785,7 @@
             "turn.done"
           ],
           "expect_stream": [
+            "turn.started",
             "turn.done"
           ]
         }
@@ -7967,6 +7990,1675 @@
           },
           "expect_execute_contents": [
             "{\"output\":[1,1],\"stdout\":\"A\\nB\\nC\"}"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "flag_during_a_tool_call_stops_before_the_next_call",
+      "description": "The flag set while a handler runs: that call completes, nothing further starts, and the model is told what completed.",
+      "tools": [
+        {
+          "name": "slow",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "slow"
+            },
+            "request_cancel": true
+          }
+        },
+        {
+          "name": "other",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "other"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"slow\", \"args\": {}}\ntools.call {\"name\": \"other\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "seen"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "step.started",
+            "step.completed",
+            "cancel.requested",
+            "execute.result",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "turn.started",
+            "tool.started",
+            "tool.completed",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "slow": 1,
+            "other": 0
+          },
+          "expect_record_fields": [
+            {
+              "type": "cancel.requested",
+              "fields": {
+                "principal": null,
+                "reason": null
+              }
+            },
+            {
+              "type": "execute.result",
+              "fields": {
+                "status": "error",
+                "next_step_index": null,
+                "run_id": "run-1"
+              }
+            }
+          ],
+          "expect_execute_content_fields": [
+            {
+              "status": "cancelled",
+              "completed_calls": [
+                {
+                  "step_key": "run-1.t0.c0",
+                  "tool": "slow",
+                  "result": {
+                    "ok": "slow"
+                  }
+                }
+              ],
+              "unconfirmed": null
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "next"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "go"
+            },
+            {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "tc0000000",
+                  "type": "function",
+                  "function": {
+                    "name": "execute",
+                    "arguments": "{\"code\": \"tools.call {\\\"name\\\": \\\"slow\\\", \\\"args\\\": {}}\\ntools.call {\\\"name\\\": \\\"other\\\", \\\"args\\\": {}}\"}"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "content": "{\"completed_calls\":[{\"result\":{\"ok\":\"slow\"},\"step_key\":\"run-1.t0.c0\",\"tool\":\"slow\"}],\"status\":\"cancelled\"}",
+              "tool_call_id": "tc0000000"
+            },
+            {
+              "role": "user",
+              "content": "next"
+            },
+            {
+              "role": "assistant",
+              "content": "seen"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "flag_before_an_approval_requiring_call_asks_no_approval",
+      "description": "A flag seen before a call that needs approval ends the run without parking.",
+      "tools": [
+        {
+          "name": "slow",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "slow"
+            },
+            "request_cancel": true
+          }
+        },
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "danger"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"slow\", \"args\": {}}\ntools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_no_records": [
+            "tool.parked",
+            "turn.parked"
+          ],
+          "expect_stream": [
+            "turn.started",
+            "tool.started",
+            "tool.completed",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "slow": 1,
+            "danger": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "flag_of_another_run_is_ignored",
+      "description": "A flag names one run; the open run is not affected by another's.",
+      "tools": [
+        {
+          "name": "echo",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "echo"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"echo\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "request_cancel": "run-9",
+          "expect_no_records": [
+            "cancel.requested"
+          ],
+          "expect_tool_calls": {
+            "echo": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "cancel_naming_another_run_is_a_noop",
+      "description": "Cancel with a run_id that is not the open run appends nothing; with the open run's id it cancels.",
+      "tools": [
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "danger"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "cancel",
+            "run_id": "run-2"
+          },
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "idle"
+          },
+          "expect_records": [],
+          "expect_stream": []
+        },
+        {
+          "input": {
+            "type": "cancel",
+            "run_id": "run-1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_records": [
+            "cancel.requested",
+            "approval.superseded",
+            "execute.result",
+            "turn.done"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "flag_on_a_crashed_run_ends_it_on_redelivery",
+      "description": "The flag outlives a dead worker; the redelivery ends the run before the pending call starts.",
+      "tools": [
+        {
+          "name": "echo",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "echo"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"echo\", \"args\": {}}"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "crash_after_record": "assistant.message",
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "request_cancel": "run-1",
+          "expect_records": [
+            "cancel.requested",
+            "execute.result",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "echo": 0
+          },
+          "expect_execute_content_fields": [
+            {
+              "status": "cancelled",
+              "completed_calls": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "cancel_while_parked_keeps_completed_calls",
+      "description": "Ending a parked run keeps the results of the calls that had completed.",
+      "tools": [
+        {
+          "name": "echo",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "echo"
+            }
+          }
+        },
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "danger"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"echo\", \"args\": {}}\ntools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "cancel"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_records": [
+            "cancel.requested",
+            "approval.superseded",
+            "execute.result",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "echo": 1,
+            "danger": 0
+          },
+          "expect_execute_content_fields": [
+            {
+              "status": "cancelled",
+              "completed_calls": [
+                {
+                  "step_key": "run-1.t0.c0",
+                  "tool": "echo",
+                  "result": {
+                    "ok": "echo"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "supersede_while_parked_keeps_completed_calls",
+      "description": "Ending a parked run keeps the results of the calls that had completed.",
+      "tools": [
+        {
+          "name": "echo",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "echo"
+            }
+          }
+        },
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "danger"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"echo\", \"args\": {}}\ntools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "ok"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "instead"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "approval.superseded",
+            "execute.result",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "echo": 1,
+            "danger": 0
+          },
+          "expect_execute_content_fields": [
+            {
+              "status": "superseded",
+              "completed_calls": [
+                {
+                  "step_key": "run-1.t0.c0",
+                  "tool": "echo",
+                  "result": {
+                    "ok": "echo"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "cancel_after_a_crash_lists_completed_and_unconfirmed_calls",
+      "description": "One answer lists both what completed and what may have happened.",
+      "tools": [
+        {
+          "name": "echo",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "echo"
+            }
+          }
+        },
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "danger"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"echo\", \"args\": {}}\ntools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id"
+          },
+          "crash_at": "after_step.started",
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "cancel"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_records": [
+            "cancel.requested",
+            "step.unconfirmed",
+            "execute.result",
+            "turn.done"
+          ],
+          "expect_execute_content_fields": [
+            {
+              "status": "cancelled",
+              "completed_calls.0.tool": "echo",
+              "completed_calls.1": null,
+              "unconfirmed.0.correlation_id": "run-1.t0.c1",
+              "unconfirmed.1": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "large_completed_result_on_cancel_spills_and_keeps_status_and_calls",
+      "description": "Past max_output_bytes the answer spills; status and the reduced completed_calls stay at the top level.",
+      "tools": [
+        {
+          "name": "big",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "request_cancel": true
+          }
+        },
+        {
+          "name": "other",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "other"
+            }
+          }
+        }
+      ],
+      "budget": {
+        "max_output_bytes": 300
+      },
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"big\", \"args\": {}}\ntools.call {\"name\": \"other\", \"args\": {}}"
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_tool_calls": {
+            "big": 1,
+            "other": 0
+          },
+          "expect_artifact_spill": true,
+          "expect_execute_content_fields": [
+            {
+              "truncated": true,
+              "status": "cancelled",
+              "completed_calls": [
+                {
+                  "step_key": "run-1.t0.c0",
+                  "tool": "big"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "flag_during_a_generation_records_interrupted_text",
+      "description": "The text already streamed stays, is journaled as interrupted and projected with the cue.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "Hel",
+            "lo wor",
+            "ld"
+          ],
+          "request_cancel_after": 2
+        },
+        {
+          "kind": "text",
+          "content": "sure"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "cancel.requested",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "turn.started",
+            "text.delta",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_record_fields": [
+            {
+              "type": "assistant.message",
+              "fields": {
+                "text": "Hello wor",
+                "interrupted": true,
+                "tool_calls": [],
+                "generation_id": "generation-1"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "next"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "go"
+            },
+            {
+              "role": "assistant",
+              "content": "Hello wor\n\n[interrupted by the user]"
+            },
+            {
+              "role": "user",
+              "content": "next"
+            },
+            {
+              "role": "assistant",
+              "content": "sure"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "flag_with_no_text_yet_records_no_assistant_message",
+      "description": "Interrupted before any text: the run is cancelled and no assistant message is recorded.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "late"
+          ],
+          "request_cancel_after": 0
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "cancel.requested",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "turn.started",
+            "turn.done"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "crash_mid_generation_emits_generation_aborted",
+      "description": "A redelivery discards the dead worker's text with worker_interrupted and asks again.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "par"
+          ],
+          "crash_after": 1
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_raise": "simulated_crash",
+          "expect_stream": [
+            "turn.started",
+            "text.delta"
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_stream": [
+            "generation.aborted",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "generation.aborted",
+              "fields": {
+                "generation_id": "generation-1",
+                "reason": "worker_interrupted"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "crash_mid_generation_records_no_interrupted_text_even_when_flagged",
+      "description": "After a crash the streamed text is discarded even if the flag is set.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "par"
+          ],
+          "crash_after": 1
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "request_cancel": "run-1",
+          "expect_records": [
+            "cancel.requested",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "generation.aborted",
+            "turn.done"
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "generation.aborted",
+              "fields": {
+                "reason": "worker_interrupted"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "superseding_a_crashed_generation_aborts_it_in_the_same_append",
+      "description": "A new message that supersedes a run left mid-generation discards its text.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "par"
+          ],
+          "crash_after": 1
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "next"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_stream": [
+            "generation.aborted",
+            "turn.started",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "generation.aborted",
+              "fields": {
+                "generation_id": "generation-1",
+                "reason": "worker_interrupted"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "error_after_pieces_aborts_the_generation_and_retries",
+      "description": "Text of a failed generation is discarded; the retry streams its own.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "par"
+          ],
+          "error_after": 1,
+          "message": "upstream reset"
+        },
+        {
+          "kind": "stream",
+          "pieces": [
+            "ok"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_stream": [
+            "turn.started",
+            "text.delta",
+            "generation.aborted",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_record_fields": [
+            {
+              "type": "assistant.message",
+              "fields": {
+                "text": "ok",
+                "interrupted": false,
+                "generation_id": "generation-2"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "several_pieces_give_several_text_deltas_that_join_to_the_answer",
+      "description": "Each piece is its own text.delta; together they are the answer.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "He",
+            "llo ",
+            "there"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_stream": [
+            "turn.started",
+            "text.delta",
+            "text.delta",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "text.delta",
+              "index": 0,
+              "fields": {
+                "delta": "He"
+              }
+            },
+            {
+              "type": "text.delta",
+              "index": 1,
+              "fields": {
+                "delta": "llo "
+              }
+            },
+            {
+              "type": "text.delta",
+              "index": 2,
+              "fields": {
+                "delta": "there"
+              }
+            }
+          ],
+          "expect_record_fields": [
+            {
+              "type": "assistant.message",
+              "fields": {
+                "text": "Hello there"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "surrogate_pair_split_across_pieces_is_joined",
+      "description": "A high surrogate ending a piece is held back and joined to the next one.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "a\ud83d",
+            "\ude00b"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_stream": [
+            "turn.started",
+            "text.delta",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "text.delta",
+              "index": 0,
+              "fields": {
+                "delta": "a"
+              }
+            },
+            {
+              "type": "text.delta",
+              "index": 1,
+              "fields": {
+                "delta": "😀b"
+              }
+            }
+          ],
+          "expect_record_fields": [
+            {
+              "type": "assistant.message",
+              "fields": {
+                "text": "a😀b"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "reply_text_that_does_not_match_the_pieces_is_retried",
+      "description": "A reply that does not continue the streamed text is a retryable model error.",
+      "model": [
+        {
+          "kind": "stream",
+          "pieces": [
+            "abc"
+          ],
+          "content": "xyz"
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_stream": [
+            "turn.started",
+            "text.delta",
+            "generation.aborted",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": 1,
+              "fields": {
+                "attempt": 2,
+                "turn": 0
+              }
+            },
+            {
+              "type": "assistant.message",
+              "fields": {
+                "text": "done"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "snapshot_past_the_inline_limit_spills_and_resumes",
+      "description": "A large sandbox snapshot is stored as an artifact and loaded on resume.",
+      "tools": [
+        {
+          "name": "echo",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "echo"
+            }
+          }
+        },
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "danger"
+            }
+          }
+        }
+      ],
+      "sandbox": "snapshot",
+      "inline_limit_bytes": 3,
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"echo\", \"args\": {}}\ntools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          },
+          "expect_record_fields": [
+            {
+              "type": "tool.parked",
+              "fields": {
+                "state_blob": "",
+                "state_artifact.mime_type": "application/octet-stream",
+                "state_artifact.sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "echo": 1,
+            "danger": 1
+          },
+          "expect_execute_statuses": [
+            "ok"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "snapshot_too_large_fails_the_turn",
+      "description": "A snapshot past max_snapshot_bytes is never journaled and asks no approval.",
+      "tools": [
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "ok": "danger"
+            }
+          }
+        }
+      ],
+      "sandbox": "snapshot",
+      "max_snapshot_bytes": 0,
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "understood"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.failed",
+            "code": "snapshot_too_large",
+            "error": "snapshot_too_large"
+          },
+          "expect_no_records": [
+            "tool.parked",
+            "turn.parked"
+          ],
+          "expect_stream": [
+            "turn.started",
+            "turn.failed"
+          ],
+          "expect_tool_calls": {
+            "danger": 0
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "again"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "go"
+            },
+            {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "tc0000000",
+                  "type": "function",
+                  "function": {
+                    "name": "execute",
+                    "arguments": "{\"code\": \"tools.call {\\\"name\\\": \\\"danger\\\", \\\"args\\\": {}}\"}"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "content": "{\"status\":\"interrupted\"}",
+              "tool_call_id": "tc0000000"
+            },
+            {
+              "role": "user",
+              "content": "again"
+            },
+            {
+              "role": "assistant",
+              "content": "understood"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "large_tool_result_spills_and_the_script_sees_it_in_full",
+      "description": "The journal keeps a reference; the script gets the value, first and on replay after a crash.",
+      "tools": [
+        {
+          "name": "big",
+          "replay": "safe",
+          "behaviour": {
+            "type": "constant",
+            "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          }
+        }
+      ],
+      "inline_limit_bytes": 64,
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"big\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "crash_after_record": "step.completed",
+          "expect_raise": "simulated_crash",
+          "expect_record_fields": [
+            {
+              "type": "step.completed",
+              "fields": {
+                "result": null,
+                "result_artifact.mime_type": "application/json",
+                "result_artifact.size_bytes": 102
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "big": 1
+          },
+          "expect_execute_content_fields": [
+            {
+              "output.0": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "turn_started_carries_the_sanitized_message_once",
+      "description": "turn.started is committed with the user.message that starts the run and is not repeated on redelivery.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "hi\u0000",
+            "message_id": "m1",
+            "attachments": [
+              {
+                "artifact_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "mime_type": "text/plain",
+                "size_bytes": 3
+              }
+            ]
+          },
+          "crash_after_record": "user.message",
+          "expect_raise": "simulated_crash",
+          "expect_stream": [
+            "turn.started"
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "turn.started",
+              "fields": {
+                "run_id": "run-1",
+                "message_id": "m1",
+                "text": "hi�",
+                "attachments": [
+                  {
+                    "artifact_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "mime_type": "text/plain",
+                    "size_bytes": 3
+                  }
+                ],
+                "principal": null
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "hi\u0000",
+            "message_id": "m1",
+            "attachments": [
+              {
+                "artifact_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "mime_type": "text/plain",
+                "size_bytes": 3
+              }
+            ]
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_stream": [
+            "text.delta",
+            "turn.done"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "fork_ignores_a_flag_for_the_inherited_run",
+      "description": "A flag naming a run the fork inherited does nothing: the fork closes that run as forked, not as cancelled.",
+      "tools": [
+        {
+          "name": "writer",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"writer\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "fork answer"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "crash_at": "after_step.started",
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "cancel"
+          },
+          "fork_to": "conf-fork",
+          "request_cancel": "run-1",
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "idle"
+          },
+          "expect_records": [],
+          "expect_stream": []
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "next"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "step.unconfirmed",
+            "execute.result",
+            "turn.failed",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "writer": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "flag_ends_a_run_behind_a_compaction_anchor",
+      "description": "The run's user.message is hidden by an anchor; its flag still ends it.",
+      "compaction_threshold": 1,
+      "model": [
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "crash_after_record": "compaction",
+          "expect_raise": "simulated_crash",
+          "expect_records_contain": [
+            "compaction"
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "request_cancel": "run-1",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_records": [
+            "cancel.requested",
+            "turn.done"
           ]
         }
       ]

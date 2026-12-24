@@ -569,6 +569,8 @@ class Cancel(MarkedInput):
     type: Literal["cancel"] = "cancel"
     principal: Principal | None = None
     reason: SanitizedStr | None = None
+    run_id: SafeStr | None = None
+    """When set and not the open run, the input is a NoOp(idle)."""
 
 
 # ---------------------------------------------------------------------------
@@ -738,6 +740,8 @@ class AssistantMessage(JournalRecordBase):
     generation_id: SafeStr | None = None
     text: SafeStr = ""
     tool_calls: list[ToolCall] = []
+    interrupted: bool = False
+    """The user interrupted the reply; `text` is what had been streamed."""
 
 
 class StepStarted(JournalRecordBase):
@@ -752,7 +756,7 @@ class StepStarted(JournalRecordBase):
 
 
 class StepCompleted(Sanitizing, JournalRecordBase):
-    """Tool call finished. `result` is the JSON value, or `artifact` replaces it on spill.
+    """Tool call finished. `result` is the JSON value unless one of the artifact fields holds it.
 
     `tool` is set only when the call was answered with an error without being
     dispatched (no `step.started`); `args_hash` is then the call's hash, or null
@@ -765,6 +769,9 @@ class StepCompleted(Sanitizing, JournalRecordBase):
     step_key: SafeStr
     result: Any = None
     artifact: ArtifactRef | None = None
+    """A reference the tool itself returned; the script sees the reference."""
+    result_artifact: ArtifactRef | None = None
+    """Where the core put a result too large to inline; the script sees the value."""
     pass_id: SafeStr | None = None
     tool: SafeStr | None = None
     args_hash: SafeStr | None = None
@@ -809,6 +816,8 @@ class ToolParked(Sanitizing, JournalRecordBase):
     tool: SafeStr
     args: dict[str, Any]
     state_blob: SafeStr = ""
+    state_artifact: ArtifactRef | None = None
+    """Holds the snapshot bytes instead of `state_blob` when they are too large to inline."""
     expires_at: SafeStr | None = None
     required_scope: SafeStr | None = None
     wake_id: SafeStr
@@ -978,6 +987,16 @@ class TextDelta(StreamEventBase):
     delta: SafeStr
 
 
+class TurnStartedEvent(StreamEventBase):
+    """A user message started a run."""
+
+    type: Literal["turn.started"] = "turn.started"
+    run_id: SafeStr
+    message_id: SafeStr | None = None
+    text: SafeStr
+    attachments: list[ArtifactRef] = []
+
+
 class GenerationAborted(StreamEventBase):
     """A generation was aborted before completion; clients discard partial draft by id."""
 
@@ -1054,7 +1073,8 @@ class TurnFailedEvent(StreamEventBase):
 
 
 type ClientStreamEvent = Annotated[
-    TextDelta
+    TurnStartedEvent
+    | TextDelta
     | GenerationAborted
     | ToolStartedEvent
     | ToolCompletedEvent

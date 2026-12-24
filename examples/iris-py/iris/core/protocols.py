@@ -215,6 +215,19 @@ class Journal(Protocol):
             (False in this version; True only if the adapter finalized/closed the stream).
         """
 
+    def request_cancel(self, session_id: str, run_id: str) -> None:
+        """Durably set the cancel flag of one run (SPEC §3.1).
+
+        One small write that needs no lease and never waits for its holder: it touches
+        no record, offset, stream event or lease. Idempotent. A session that does not
+        exist is left alone (nothing is created), and a flag for a run that is over has
+        no effect; either may be discarded once the run has ended. A fork does not
+        inherit flags.
+        """
+
+    def cancel_requested(self, session_id: str, run_id: str) -> bool:
+        """Read the cancel flag of one run. Needs no lease."""
+
 
 class StreamSink(Protocol):
     """Read side of the durable client stream. Writes go through Journal.append outbox.

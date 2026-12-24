@@ -82,6 +82,7 @@ def test_happy_path_tool_call() -> None:
     envelope = json.loads(result.content)
     assert envelope["output"] == {"echo": {"x": 1}}
     assert harness.stream_types("s1") == [
+        "turn.started",
         "tool.started",
         "tool.completed",
         "text.delta",
@@ -268,3 +269,24 @@ def test_happy_and_approval_scenario_on_pg(
     )
     assert isinstance(outcome, TurnDone)
     assert harness.call_counts["danger"] == 1
+
+
+def test_a_spilled_result_has_the_same_key_order_on_every_pass() -> None:
+    code = 'big = tools.call("big", {})\ntools.call("echo", {"first": list(big)[0]})'
+    harness = monty_harness(
+        [
+            chat_response(tool_calls=[execute_call("c1", code)]),
+            chat_response(content="done"),
+        ]
+    )
+    harness.inline_limit_bytes = 8
+    harness.add_tool("big", lambda _args, _ctx: {"zeta": 1, "alpha": 2}, replay="unsafe")
+    harness.add_tool("echo", lambda args, _ctx: args, replay="safe")
+    with pytest.raises(SimulatedCrashError):
+        harness.drive(
+            "s1", user(message_id="m1"), crash_hook=crash_once("after_step.started", "run-1.t0.c1")
+        )
+    outcome = harness.drive("s1", user(message_id="m1"))
+    assert isinstance(outcome, TurnDone)
+    assert harness.records_of("s1", ExecuteResultRecord)[0].status == "ok"
+    assert harness.call_counts == {"big": 1, "echo": 1}

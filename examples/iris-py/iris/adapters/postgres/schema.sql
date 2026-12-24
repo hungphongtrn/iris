@@ -79,3 +79,12 @@ CREATE TABLE IF NOT EXISTS stream_events (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (stream_id, "offset")
 );
+
+-- Cancel flags. Deliberately separate from sessions (and without a foreign key), so
+-- request_cancel never waits on the session row a lease holder has locked.
+CREATE TABLE IF NOT EXISTS cancel_requests (
+    session_id text NOT NULL,
+    run_id text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (session_id, run_id)
+);

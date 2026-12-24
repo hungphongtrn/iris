@@ -80,6 +80,8 @@ class Harness:
     system_prompt: str = SYSTEM_PROMPT
     compaction_policy: Any = None
     summarizer: Any = None
+    inline_limit_bytes: int = 262_144
+    max_snapshot_bytes: int | None = None
 
     def add_tool(  # noqa: PLR0913  # test helper exposes every ToolSpec field
         self,
@@ -129,6 +131,8 @@ class Harness:
             compaction_policy=self.compaction_policy,
             agent_id="test-agent",
             crash_hook=crash_hook,
+            inline_limit_bytes=self.inline_limit_bytes,
+            max_snapshot_bytes=self.max_snapshot_bytes,
         )
 
     def drive(

@@ -105,7 +105,12 @@ def test_approval_park_persists_snapshot_and_stream() -> None:
     assert record.call_id == parked.call_id
     assert record.state_blob != ""
     assert record.required_scope == "sap:approve"
-    assert harness.stream_types("s1") == ["tool.parked", "approval.requested", "turn.parked"]
+    assert harness.stream_types("s1") == [
+        "turn.started",
+        "tool.parked",
+        "approval.requested",
+        "turn.parked",
+    ]
 
 
 def test_approval_approved_resumes_without_second_approval() -> None:
@@ -182,7 +187,7 @@ def test_approval_superseded_by_user_message() -> None:
         harness.records("s1"), last_request, system_prompt=harness.system_prompt
     )
     tool_messages = [m for m in messages if m.role == "tool"]
-    assert tool_messages[-1].content == '{"status":"superseded"}'
+    assert tool_messages[-1].content == '{"completed_calls":[],"status":"superseded"}'
 
 
 def test_approval_scope_check_rejects_unauthorized_approver() -> None:
@@ -379,7 +384,7 @@ def test_cancel_while_parked_supersedes_and_finishes() -> None:
     assert isinstance(outcome, TurnDone)
     assert outcome.stop_reason == "cancelled"
     types = harness.record_types("s1")
-    assert types[-3:] == ["cancel.requested", "approval.superseded", "turn.done"]
+    assert types[-4:] == ["cancel.requested", "approval.superseded", "execute.result", "turn.done"]
     assert harness.stream_types("s1")[-1] == "turn.done"
 
 

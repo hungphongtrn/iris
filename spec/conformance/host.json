@@ -1,0 +1,276 @@
+{
+ "v": 1,
+ "description": "Host liveness: one user message is delivered and every accepted run and park still reaches its end.",
+ "vectors": [
+  {
+   "name": "approval_expires_unattended",
+   "description": "Nobody decides the approval: the host wakes the park at its expiry and the run ends.",
+   "tools": [
+    {
+     "name": "danger",
+     "replay": "unsafe",
+     "behaviour": {
+      "type": "constant",
+      "value": {
+       "ok": true
+      }
+     },
+     "approval": "required",
+     "required_scope": "sap:approve"
+    }
+   ],
+   "model": [
+    {
+     "kind": "tool_calls",
+     "calls": [
+      {
+       "id": "c1",
+       "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+      }
+     ]
+    },
+    {
+     "kind": "text",
+     "content": "not approved"
+    }
+   ],
+   "expect_stream_end": [
+    {
+     "type": "turn.done",
+     "stop_reason": "assistant"
+    }
+   ],
+   "expect_tool_calls": {
+    "danger": 0
+   }
+  },
+  {
+   "name": "worker_dies_mid_run",
+   "description": "The worker dies with a tool dispatch committed: the host drives the run again and it finishes.",
+   "tools": [
+    {
+     "name": "probe",
+     "replay": "safe",
+     "behaviour": {
+      "type": "constant",
+      "value": {
+       "ok": true
+      }
+     }
+    }
+   ],
+   "model": [
+    {
+     "kind": "tool_calls",
+     "calls": [
+      {
+       "id": "c1",
+       "code": "tools.call {\"name\": \"probe\", \"args\": {}}"
+      }
+     ]
+    },
+    {
+     "kind": "text",
+     "content": "finished"
+    }
+   ],
+   "crash_after_record": "step.started",
+   "expect_stream_end": [
+    {
+     "type": "text.delta",
+     "delta": "finished"
+    },
+    {
+     "type": "turn.done",
+     "stop_reason": "assistant"
+    }
+   ],
+   "expect_tool_calls": {
+    "probe": 1
+   }
+  },
+  {
+   "name": "worker_dies_before_the_wake_is_armed",
+   "description": "The worker dies after the approval park commits and before its wake is armed: the approval still expires.",
+   "tools": [
+    {
+     "name": "danger",
+     "replay": "unsafe",
+     "behaviour": {
+      "type": "constant",
+      "value": {
+       "ok": true
+      }
+     },
+     "approval": "required",
+     "required_scope": "sap:approve"
+    }
+   ],
+   "model": [
+    {
+     "kind": "tool_calls",
+     "calls": [
+      {
+       "id": "c1",
+       "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+      }
+     ]
+    },
+    {
+     "kind": "text",
+     "content": "not approved"
+    }
+   ],
+   "crash_after_record": "turn.parked",
+   "expect_stream_end": [
+    {
+     "type": "turn.done",
+     "stop_reason": "assistant"
+    }
+   ],
+   "expect_tool_calls": {
+    "danger": 0
+   }
+  },
+  {
+   "name": "delay_park_wakes",
+   "description": "A pending tool parks the run; the host wakes it at wake_at.",
+   "tools": [
+    {
+     "name": "slow",
+     "replay": "safe",
+     "behaviour": {
+      "type": "sequence",
+      "values": [
+       {
+        "type": "pending",
+        "wake_at": "2026-12-23T00:05:00Z",
+        "note": "waiting"
+       },
+       {
+        "type": "constant",
+        "value": {
+         "ok": true
+        }
+       }
+      ]
+     }
+    }
+   ],
+   "model": [
+    {
+     "kind": "tool_calls",
+     "calls": [
+      {
+       "id": "c1",
+       "code": "tools.call {\"name\": \"slow\", \"args\": {}}"
+      }
+     ]
+    },
+    {
+     "kind": "text",
+     "content": "finished"
+    }
+   ],
+   "expect_stream_end": [
+    {
+     "type": "turn.done",
+     "stop_reason": "assistant"
+    }
+   ],
+   "expect_tool_calls": {
+    "slow": 2
+   }
+  },
+  {
+   "name": "worker_dies_during_a_wake",
+   "description": "The worker dies while a wake is being served: the timer is delivered again and the run finishes.",
+   "tools": [
+    {
+     "name": "slow",
+     "replay": "safe",
+     "behaviour": {
+      "type": "sequence",
+      "values": [
+       {
+        "type": "pending",
+        "wake_at": "2026-12-23T00:05:00Z",
+        "note": "waiting"
+       },
+       {
+        "type": "constant",
+        "value": {
+         "ok": true
+        }
+       }
+      ]
+     }
+    }
+   ],
+   "model": [
+    {
+     "kind": "tool_calls",
+     "calls": [
+      {
+       "id": "c1",
+       "code": "tools.call {\"name\": \"slow\", \"args\": {}}"
+      }
+     ]
+    },
+    {
+     "kind": "text",
+     "content": "finished"
+    }
+   ],
+   "crash_after_record": "execute.result",
+   "expect_stream_end": [
+    {
+     "type": "turn.done",
+     "stop_reason": "assistant"
+    }
+   ],
+   "expect_tool_calls": {
+    "slow": 2
+   }
+  },
+  {
+   "name": "cancel_interrupts_a_parked_run",
+   "description": "The client cancels a run parked on approval: the run ends cancelled and later timers change nothing.",
+   "tools": [
+    {
+     "name": "danger",
+     "replay": "unsafe",
+     "behaviour": {
+      "type": "constant",
+      "value": {
+       "ok": true
+      }
+     },
+     "approval": "required",
+     "required_scope": "sap:approve"
+    }
+   ],
+   "model": [
+    {
+     "kind": "tool_calls",
+     "calls": [
+      {
+       "id": "c1",
+       "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+      }
+     ]
+    }
+   ],
+   "cancel_after_s": 60,
+   "expect_stream_end": [
+    {
+     "type": "turn.done",
+     "stop_reason": "cancelled"
+    }
+   ],
+   "expect_tool_calls": {
+    "danger": 0
+   }
+  }
+ ]
+}

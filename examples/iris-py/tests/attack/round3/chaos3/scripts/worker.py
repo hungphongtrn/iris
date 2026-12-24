@@ -122,6 +122,9 @@ class ChaosScheduler:
         self._faults = faults
         self._conn = conn
 
+    def schedule_recovery(self, session_id: str, at: str) -> None:
+        """This harness redelivers dead invocations itself."""
+
     def schedule_wake(self, session_id: str, wake_id: str, wake_at: str) -> None:
         if self._faults.roll(self._faults.sched_kill):
             self._conn.send({"kind": "self_kill", "after": ["before_schedule"]})

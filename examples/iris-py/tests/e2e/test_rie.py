@@ -240,6 +240,7 @@ def test_full_sap_story_through_rie() -> None:  # noqa: PLR0915  # full e2e stor
         assert outcome1["reason"] == "approval"
         call_id = _as_str(outcome1["call_id"])
         assert [event["type"] for event in _events(first)] == [
+            "turn.started",
             "tool.started",
             "tool.completed",
             "tool.parked",
@@ -276,6 +277,7 @@ def test_full_sap_story_through_rie() -> None:  # noqa: PLR0915  # full e2e stor
             "tool.started",
             "tool.completed",
             "text.delta",
+            "text.delta",
             "turn.done",
         ]
         completed = [event for event in _events(second) if event["type"] == "tool.completed"]
@@ -286,7 +288,7 @@ def test_full_sap_story_through_rie() -> None:  # noqa: PLR0915  # full e2e stor
         deltas = [
             _as_str(event["delta"]) for event in _events(second) if event["type"] == "text.delta"
         ]
-        assert any(APPROVAL_FINAL_TEXT in delta for delta in deltas)
+        assert APPROVAL_FINAL_TEXT in "".join(deltas)
 
         read_stream = recorder.invoke(
             "approval.read_stream",
@@ -299,12 +301,12 @@ def test_full_sap_story_through_rie() -> None:  # noqa: PLR0915  # full e2e stor
         assert read_stream["ok"] is True
         stream_events = _events(read_stream)
         stream_types = [_as_str(event["type"]) for event in stream_events]
-        assert len(stream_events) == 11
+        assert len(stream_events) == 13
         assert stream_types.count("tool.parked") == 1
         assert stream_types.count("approval.requested") == 1
         assert stream_types.count("turn.parked") == 1
         assert stream_types.count("turn.done") == 1
-        assert stream_types.count("text.delta") == 1
+        assert stream_types.count("text.delta") == 2
 
         order_4711 = _order_row("4711")
         assert order_4711[0] == 20
@@ -387,7 +389,7 @@ def test_full_sap_story_through_rie() -> None:  # noqa: PLR0915  # full e2e stor
             for event in _events(delay_third)
             if event["type"] == "text.delta"
         ]
-        assert any(DELAY_FINAL_TEXT in delta for delta in deltas3)
+        assert DELAY_FINAL_TEXT in "".join(deltas3)
         order_4712 = _order_row("4712")
         assert order_4712[0] == 9
         assert order_4712[1] == "changed"

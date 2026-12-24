@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import cast
 
 import pytest
 
@@ -84,3 +85,15 @@ def test_recording_scheduler_captures_wakes() -> None:
     scheduler = RecordingScheduler()
     scheduler.schedule_wake("s", "w", "2026-12-23T00:00:00Z")
     assert scheduler.wakes == [("s", "w", "2026-12-23T00:00:00Z")]
+
+
+def test_event_bridge_recovery_invokes_op_recover() -> None:
+    stub = _StubSchedulerClient()
+    scheduler = EventBridgeScheduler(target_arn="arn:t", role_arn="arn:r", client=stub)
+
+    scheduler.schedule_recovery("s-1", "2026-12-23T00:05:00Z")
+
+    [call] = stub.calls
+    assert call["ScheduleExpression"] == "at(2026-12-23T00:05:00)"
+    target = cast("dict[str, object]", call["Target"])
+    assert target["Input"] == '{"op":"recover","session_id":"s-1"}'

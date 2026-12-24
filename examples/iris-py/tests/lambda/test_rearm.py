@@ -129,6 +129,16 @@ class RejectingClient:
         raise ClientError(self.code)
 
 
+class WakeRejectingClient(RejectingClient):
+    """Accepts recovery schedules, so that the drive itself runs."""
+
+    @override
+    def create_schedule(self, **kwargs: object) -> object:
+        if '"op":"wake"' in as_str(as_dict(kwargs["Target"])["Input"]):
+            raise ClientError(self.code)
+        return {}
+
+
 @pytest.mark.parametrize("code", ["ConflictException", "ThrottlingException"])
 def test_a_rejected_schedule_never_counts_as_armed(code: str) -> None:
     scheduler = EventBridgeScheduler(
@@ -145,14 +155,14 @@ def test_an_early_fired_schedule_that_still_exists_does_not_block_the_rearm() ->
     runtime = make_memory_runtime(clock=clock, scheduler=scheduler)
     parked = _delay_parked(runtime)
     wake_id = as_str(as_dict(parked["outcome"])["wake_id"])
-    (fired,) = service.live
+    (fired,) = [name for name, event in service.live.items() if wake_id in event]
     clock.advance(-60)
     early = invoke(runtime, _wake(wake_id))
     assert as_dict(early["outcome"])["type"] == "turn.parked"
     assert early["wake_scheduled"] is True
     del service.live[fired]  # self-deletion happens after the early wake was handled
-    (rearmed,) = service.live
-    assert wake_id in service.live[rearmed]
+    (rearmed,) = [name for name, event in service.live.items() if wake_id in event]
+    assert rearmed != fired
     clock.advance(120)
     assert as_dict(invoke(runtime, _wake(wake_id))["outcome"])["type"] == "turn.done"
     duplicate = as_dict(invoke(runtime, _wake(wake_id))["outcome"])
@@ -161,7 +171,7 @@ def test_an_early_fired_schedule_that_still_exists_does_not_block_the_rearm() ->
 
 def test_a_fired_timer_that_is_still_listed_is_not_counted_as_armed() -> None:
     scheduler = EventBridgeScheduler(
-        target_arn="arn:t", role_arn="arn:r", client=RejectingClient("ConflictException")
+        target_arn="arn:t", role_arn="arn:r", client=WakeRejectingClient("ConflictException")
     )
     runtime = make_memory_runtime(scheduler=scheduler)
     parked = _delay_parked(runtime)

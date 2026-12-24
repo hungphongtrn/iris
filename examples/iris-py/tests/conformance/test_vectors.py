@@ -10,8 +10,9 @@ request is wire-valid, and no private data leaks into the client stream.
 import base64
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast, override
@@ -45,6 +46,7 @@ from iris.core.types import (
     AssistantMessage,
     Cancel,
     ChatMessage,
+    ChatRequest,
     ClientStreamEvent,
     CompactionRecord,
     ExecBudget,
@@ -73,6 +75,7 @@ from iris.core.types import (
     TurnParked,
     Usage,
     UserMessage,
+    UserMessageRecord,
     parse_sandbox_result,
 )
 from tests.support import DEFAULT_PRINCIPAL, Harness, SimulatedCrashError, crash_once, make_harness
@@ -103,6 +106,8 @@ VECTOR_KEYS = frozenset(
         "sandbox",
         "sandbox_result",
         "expect_final_record_types",
+        "inline_limit_bytes",
+        "max_snapshot_bytes",
     }
 )
 STEP_KEYS = frozenset(
@@ -145,6 +150,8 @@ STEP_KEYS = frozenset(
         "expect_artifact_spill",
         "expect_sanitized",
         "expect_record_fields",
+        "expect_stream_fields",
+        "request_cancel",
     }
 )
 TOOL_KEYS = frozenset(
@@ -162,7 +169,14 @@ TOOL_KEYS = frozenset(
 BEHAVIOURS = frozenset(
     {"echo", "constant", "principal", "not_json", "raise", "pending", "artifact", "sequence"}
 )
-MODEL_KINDS = frozenset({"tool_calls", "text", "error", "aborted"})
+MODEL_KINDS = frozenset({"tool_calls", "text", "error", "aborted", "stream"})
+STREAM_INTERRUPTIONS = frozenset({"request_cancel_after", "error_after", "crash_after"})
+STREAM_KEYS = STREAM_INTERRUPTIONS | frozenset(
+    {"kind", "pieces", "cost", "calls", "content", "message", "retryable"}
+)
+
+_current: dict[str, str] = {}
+"""The session the running step drives, for behaviours that set its cancel flag."""
 
 
 def _load_vectors() -> list[dict[str, Any]]:
@@ -224,6 +238,14 @@ class _JournalProxy(Journal):
             self.record_type = None
             return True
         return False
+
+    @override
+    def request_cancel(self, session_id: str, run_id: str) -> None:
+        self.inner.request_cancel(session_id, run_id)
+
+    @override
+    def cancel_requested(self, session_id: str, run_id: str) -> bool:
+        return self.inner.cancel_requested(session_id, run_id)
 
     @override
     def append(
@@ -325,6 +347,83 @@ class _ConflictingReplay(_JournalProxy):
         )
 
 
+class _VectorModel(MockModelClient):
+    """MockModelClient that also plays `stream` steps through the core's hooks."""
+
+    def __init__(self, script: list[dict[str, Any]], flag: Callable[[], None]) -> None:
+        super().__init__(_model_steps(script))
+        self._flag = flag
+
+    @override
+    def complete(
+        self,
+        request: ChatRequest,
+        *,
+        on_text: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> ModelResult:
+        result = super().complete(request)
+        if not isinstance(result, _StreamResult):
+            return result
+        assert on_text is not None
+        assert cancelled is not None
+        spec = result.spec
+        pieces = cast("list[str]", spec["pieces"])
+        for count in range(len(pieces) + 1):
+            if count > 0:
+                on_text(pieces[count - 1])
+            if spec.get("crash_after") == count:
+                raise SimulatedCrashError
+            if spec.get("error_after") == count:
+                raise ModelCallError(spec["message"], retryable=spec.get("retryable", True))
+            if spec.get("request_cancel_after") == count:
+                self._flag()
+            if cancelled():
+                msg = "cancelled by the caller"
+                raise ModelCallError(msg)
+        return result
+
+
+@dataclass(frozen=True)
+class _StreamResult(ModelResult):
+    """The reply a `stream` step ends with, carrying the step for `_VectorModel`."""
+
+    spec: dict[str, Any] = field(default_factory=dict)
+
+
+def _stream_step(item: dict[str, Any]) -> ModelResult:
+    assert set(item) <= STREAM_KEYS, set(item) - STREAM_KEYS
+    assert len(set(item) & STREAM_INTERRUPTIONS) <= 1, item
+    content = item.get("content", "".join(item["pieces"]))
+    calls = [_model_call(call) for call in item.get("calls", [])]
+    response = chat_response(content=content, tool_calls=calls or None, usage=_usage(item))
+    return _StreamResult(
+        raw_request={},
+        raw_response={},
+        response=response,
+        events=[],
+        cost_usd=item.get("cost"),
+        spec=item,
+    )
+
+
+def _flag_open_run(harness: Harness) -> None:
+    """Request a cancel of the run the current step drives."""
+    run_id = harness.records_of(_current["session"], UserMessageRecord)[-1].run_id
+    assert run_id is not None
+    harness.journal.request_cancel(_current["session"], run_id)
+
+
+def _flagging(harness: Harness, handler: ToolHandler) -> ToolHandler:
+    """Set the open run's cancel flag while `handler` runs."""
+
+    def flagged(args: dict[str, Any], ctx: ToolContext) -> object:
+        _flag_open_run(harness)
+        return handler(args, ctx)
+
+    return flagged
+
+
 def _tool_handler(behaviour: dict[str, Any], artifacts: InMemoryArtifactStore) -> ToolHandler:
     """Build a tool handler from a declarative behaviour."""
     kind = behaviour["type"]
@@ -378,6 +477,8 @@ def _build_harness(vector: dict[str, Any]) -> Harness:
         budget=ExecBudget(**vector.get("budget", {})),
         approval_ttl_s=vector.get("approval_ttl_s", 3600.0),
     )
+    harness.inline_limit_bytes = vector.get("inline_limit_bytes", harness.inline_limit_bytes)
+    harness.max_snapshot_bytes = vector.get("max_snapshot_bytes")
     if vector.get("deadline_after_s") is not None:
         harness.deadline_at = harness.clock.now() + timedelta(seconds=vector["deadline_after_s"])
     for tool in vector.get("tools", []):
@@ -387,7 +488,7 @@ def _build_harness(vector: dict[str, Any]) -> Harness:
     if vector.get("compaction_threshold") is not None:
         harness.compaction_policy = TokenThresholdPolicy(threshold=vector["compaction_threshold"])
         harness.summarizer = _Summarizer()
-    harness.model = MockModelClient(_model_steps(vector["model"]))
+    harness.model = _VectorModel(vector["model"], lambda: _flag_open_run(harness))
     return harness
 
 
@@ -405,6 +506,12 @@ def _register_tool(harness: Harness, tool: dict[str, Any]) -> None:
     )
     if "advance_s" in tool["behaviour"]:
         _advance_on_call(harness, tool["name"], tool["behaviour"]["advance_s"])
+    if tool["behaviour"].get("request_cancel"):
+        handler = harness.registry.get_handler(tool["name"])
+        spec = harness.registry.get_tool(tool["name"])
+        assert handler is not None
+        assert spec is not None
+        harness.registry.add_tool(spec, _flagging(harness, handler))
 
 
 def _advance_on_call(harness: Harness, name: str, seconds: float) -> None:
@@ -459,6 +566,8 @@ def _model_steps(script: list[dict[str, Any]]) -> list[Step]:
                     ],
                 )
             )
+        elif kind == "stream":
+            steps.append(_stream_step(item))
         else:
             msg = f"unknown model step {kind}"
             raise ValueError(msg)
@@ -502,7 +611,11 @@ def _input(payload: dict[str, Any], env: dict[str, str]) -> Input:
     if kind == "resume.delay":
         return ResumeDelay(wake_id=resolved["wake_id"])
     if kind == "cancel":
-        return Cancel(principal=DEFAULT_PRINCIPAL, reason=resolved.get("reason"))
+        return Cancel(
+            principal=DEFAULT_PRINCIPAL,
+            reason=resolved.get("reason"),
+            run_id=resolved.get("run_id"),
+        )
     msg = f"unknown input {kind}"
     raise ValueError(msg)
 
@@ -628,6 +741,9 @@ def _run_step(
     stream_start = len(harness.stream(session))
     hook = crash_once(step["crash_at"]) if step.get("crash_at") else None
     input_value = _input(step["input"], env)
+    _current["session"] = session
+    if "request_cancel" in step:
+        harness.journal.request_cancel(session, step["request_cancel"])
     held = (
         harness.journal.acquire_lease(session, 60, harness.clock.now())
         if step.get("pre_lease")
@@ -728,20 +844,27 @@ def _lookup(value: object, path: str) -> object:
     return value
 
 
+def _check_fields(
+    items: Sequence[JournalRecord | ClientStreamEvent], check: dict[str, Any]
+) -> None:
+    """Selected fields of one chosen record or stream event."""
+    matches = [item for item in items if item.type == check["type"]]
+    index = check.get("index", 0)
+    assert -len(matches) <= index < len(matches), f"{check['type']}[{index}] of {len(matches)}"
+    dumped = matches[index].model_dump(mode="json")
+    for path, expected in check["fields"].items():
+        actual = _lookup(dumped, path)
+        assert actual == expected, f"{check['type']}[{index}].{path}: {actual!r} != {expected!r}"
+
+
 def _assert_fields(
     harness: Harness, session: str, step: dict[str, Any], env: dict[str, str]
 ) -> None:
     """Selected fields of chosen records and of execute.result contents."""
     for check in cast("list[dict[str, Any]]", _resolve(step.get("expect_record_fields", []), env)):
-        matches = [r for r in harness.records(session) if r.type == check["type"]]
-        index = check.get("index", 0)
-        assert -len(matches) <= index < len(matches), f"{check['type']}[{index}] of {len(matches)}"
-        dumped = matches[index].model_dump(mode="json")
-        for path, expected in check["fields"].items():
-            actual = _lookup(dumped, path)
-            assert actual == expected, (
-                f"{check['type']}[{index}].{path}: {actual!r} != {expected!r}"
-            )
+        _check_fields(harness.records(session), check)
+    for check in cast("list[dict[str, Any]]", _resolve(step.get("expect_stream_fields", []), env)):
+        _check_fields(harness.stream(session), check)
     if "expect_execute_content_fields" in step:
         results = harness.records_of(session, ExecuteResultRecord)
         expected_fields = step["expect_execute_content_fields"]

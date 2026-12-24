@@ -464,6 +464,61 @@
         {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c1","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}},
         {"op":"read_from_latest_compaction","session":"s","expect":{"compaction":null,"records":[{"offset":0,"type":"step.started","step_key":"run.t0.c0"},{"offset":1,"type":"step.started","step_key":"run.t0.c1"}],"tail_offset":2}}
       ]
+    },
+    {
+      "id": "request-cancel-while-leased-changes-nothing-else",
+      "description": "Another worker holds the lease: the flag is set without it, and the tail, the stream and the lease are unchanged.",
+      "spec": ["SPEC.md Journal request_cancel, cancel_requested"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"a"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"cancel_requested","session":"s","run_id":"run-1","expect":{"requested":false}},
+        {"op":"request_cancel","session":"s","run_id":"run-1","expect":"ok"},
+        {"op":"cancel_requested","session":"s","run_id":"run-1","expect":{"requested":true}},
+        {"op":"read","session":"s","expect":{"tail_offset":1}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"next_offset":1,"up_to_date":true,"closed":false}},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"expect":{"error":"lease_error"}},
+        {"op":"append","session":"s","token":"t1","expected_offset":1,"idempotency_key":"k1","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":2,"offsets":[1],"replayed":false}}}
+      ]
+    },
+    {
+      "id": "request-cancel-is-per-run-and-idempotent",
+      "description": "The flag names one run; asking twice is the same as once.",
+      "spec": ["SPEC.md Journal request_cancel, cancel_requested"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"request_cancel","session":"s","run_id":"run-1","expect":"ok"},
+        {"op":"request_cancel","session":"s","run_id":"run-1","expect":"ok"},
+        {"op":"cancel_requested","session":"s","run_id":"run-1","expect":{"requested":true}},
+        {"op":"cancel_requested","session":"s","run_id":"run-2","expect":{"requested":false}}
+      ]
+    },
+    {
+      "id": "request-cancel-of-unknown-session-is-ignored",
+      "description": "A request for a session that does not exist has no effect and creates no session.",
+      "spec": ["SPEC.md Journal request_cancel, cancel_requested"],
+      "steps": [
+        {"op":"request_cancel","session":"s","run_id":"run-1","expect":"ok"},
+        {"op":"cancel_requested","session":"s","run_id":"run-1","expect":{"requested":false}},
+        {"op":"read","session":"s","expect":{"tail_offset":0,"records":[]}},
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"cancel_requested","session":"s","run_id":"run-1","expect":{"requested":false}}
+      ]
+    },
+    {
+      "id": "fork-does-not-inherit-the-cancel-flag",
+      "description": "A fork starts without the source's cancel flags; the source keeps them.",
+      "spec": ["SPEC.md Journal request_cancel, cancel_requested"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"expect":{"ok":{"next_offset":1,"offsets":[0],"replayed":false}}},
+        {"op":"request_cancel","session":"s","run_id":"run-1","expect":"ok"},
+        {"op":"fork","source":"s","at_offset":1,"new_session":"fork","expect":"ok"},
+        {"op":"cancel_requested","session":"fork","run_id":"run-1","expect":{"requested":false}},
+        {"op":"cancel_requested","session":"s","run_id":"run-1","expect":{"requested":true}}
+      ]
     }
   ]
 }

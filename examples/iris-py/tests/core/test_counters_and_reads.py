@@ -59,6 +59,14 @@ class _Counting(Journal):
         self.rehydrated = 0
 
     @override
+    def request_cancel(self, session_id: str, run_id: str) -> None:
+        self.inner.request_cancel(session_id, run_id)
+
+    @override
+    def cancel_requested(self, session_id: str, run_id: str) -> bool:
+        return self.inner.cancel_requested(session_id, run_id)
+
+    @override
     def read(self, session_id: str, from_offset: int = 0) -> JournalRead:
         self.full_reads += 1
         return self.inner.read(session_id, from_offset)

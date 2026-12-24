@@ -53,7 +53,7 @@ def test_plain_chat_turn() -> None:
         "turn.done",
     ]
     # The client stream is a separate outbox the journal commits atomically with records.
-    assert harness.stream_types("s1") == ["text.delta", "turn.done"]
+    assert harness.stream_types("s1") == ["turn.started", "text.delta", "turn.done"]
 
 
 def test_tool_call_parks_for_approval_then_completes() -> None:
@@ -77,7 +77,12 @@ def test_tool_call_parks_for_approval_then_completes() -> None:
     assert parked.reason == "approval"
     assert harness.call_counts == {}
     assert harness.record_types("s1")[-2:] == ["tool.parked", "turn.parked"]
-    assert harness.stream_types("s1") == ["tool.parked", "approval.requested", "turn.parked"]
+    assert harness.stream_types("s1") == [
+        "turn.started",
+        "tool.parked",
+        "approval.requested",
+        "turn.parked",
+    ]
 
     # Second invocation: a new input, a new drive(). It finds the park in the journal,
     # records the decision, replays the script and this time dispatches the tool once.

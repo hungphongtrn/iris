@@ -417,6 +417,10 @@
             "$ref": "#/$defs/ToolCall"
           },
           "type": "array"
+        },
+        "interrupted": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "title": "AssistantMessage",
@@ -453,6 +457,18 @@
         "reason": {
           "anyOf": [
             {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
               "type": "string"
             },
             {
@@ -797,11 +813,15 @@
           "tool.started": "#/$defs/ToolStartedEvent",
           "turn.done": "#/$defs/TurnDoneEvent",
           "turn.failed": "#/$defs/TurnFailedEvent",
-          "turn.parked": "#/$defs/TurnParkedEvent"
+          "turn.parked": "#/$defs/TurnParkedEvent",
+          "turn.started": "#/$defs/TurnStartedEvent"
         },
         "propertyName": "type"
       },
       "oneOf": [
+        {
+          "$ref": "#/$defs/TurnStartedEvent"
+        },
         {
           "$ref": "#/$defs/TextDelta"
         },
@@ -2637,7 +2657,7 @@
       "type": "object"
     },
     "StepCompleted": {
-      "description": "Tool call finished. `result` is the JSON value, or `artifact` replaces it on spill.\n\n`tool` is set only when the call was answered with an error without being\ndispatched (no `step.started`); `args_hash` is then the call's hash, or null\nwhen its arguments were not a JSON value.\n\nSPEC §2.5, §5.4.",
+      "description": "Tool call finished. `result` is the JSON value unless one of the artifact fields holds it.\n\n`tool` is set only when the call was answered with an error without being\ndispatched (no `step.started`); `args_hash` is then the call's hash, or null\nwhen its arguments were not a JSON value.\n\nSPEC §2.5, §5.4.",
       "properties": {
         "v": {
           "const": 1,
@@ -2708,6 +2728,17 @@
           "default": null
         },
         "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "result_artifact": {
           "anyOf": [
             {
               "$ref": "#/$defs/ArtifactRef"
@@ -3301,6 +3332,17 @@
           "default": "",
           "pattern": "^[^\\u0000]*$",
           "type": "string"
+        },
+        "state_artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "expires_at": {
           "anyOf": [
@@ -4180,6 +4222,67 @@
         "wake_id"
       ],
       "title": "TurnPaused",
+      "type": "object"
+    },
+    "TurnStartedEvent": {
+      "description": "A user message started a run.",
+      "properties": {
+        "v": {
+          "const": 1,
+          "default": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "turn.started",
+          "default": "turn.started",
+          "type": "string"
+        },
+        "run_id": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "message_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "text": {
+          "pattern": "^[^\\u0000]*$",
+          "type": "string"
+        },
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "type",
+        "v",
+        "run_id",
+        "text"
+      ],
+      "title": "TurnStartedEvent",
       "type": "object"
     },
     "Unconfirmed": {

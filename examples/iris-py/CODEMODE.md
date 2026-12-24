@@ -14,10 +14,11 @@ normative rules are in [spec/SPEC.md](../spec/SPEC.md) §3.3 and §5.
   (`tool.parked.state_blob`); after the decision the script continues at that call. Every other
   interruption (delay park, deadline pause, worker crash) runs the script again from line 1, or from
   the call's latest approval snapshot if it has one. Calls already made are answered from the
-  journal, not dispatched again. Replay checks each call's tool name and arguments: a mismatch ends
+  journal, not dispatched again. A large approval snapshot goes to an artifact
+  (`tool.parked.state_artifact`); one over the host's `max_snapshot_bytes` fails the run. Replay checks each call's tool name and arguments: a mismatch ends
   the pass with `replay_diverged`.
-- A pass can be cut short at a tool call (approval, delay, `unconfirmed`, divergence, call budget).
-  The script cannot catch this with `try`.
+- A pass can be cut short at a tool call (approval, delay, `unconfirmed`, divergence, call budget,
+  cancel, deadline). The script cannot catch this with `try`.
 
 ## Language and limits
 

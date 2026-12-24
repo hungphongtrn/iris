@@ -56,10 +56,16 @@ def test_abandoned_sap_posting_is_unconfirmed_not_interrupted(abandon: Input) ->
     (result,) = [m for m in harness.model.requests[-1].messages if m.role == "tool"]
     assert isinstance(result.content, str)
     assert json.loads(result.content) == {
-        "status": "unconfirmed",
-        "correlation_id": record.step_key,
-        "verify_with": "sap_get_invoice",
-        "reconcile_note": "look up the invoice before posting again",
+        "status": "cancelled" if isinstance(abandon, Cancel) else "superseded",
+        "completed_calls": [],
+        "unconfirmed": [
+            {
+                "status": "unconfirmed",
+                "correlation_id": record.step_key,
+                "verify_with": "sap_get_invoice",
+                "reconcile_note": "look up the invoice before posting again",
+            }
+        ],
     }
     assert harness.call_counts.get("sap_post_invoice", 0) == 0
 
