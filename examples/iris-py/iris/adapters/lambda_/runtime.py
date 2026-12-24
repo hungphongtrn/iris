@@ -6,7 +6,7 @@ Environment variables:
   - IRIS_AGENT=examples.sap_agent (agent package exposing build_agent(context))
   - IRIS_ARTIFACTS_BUCKET (S3) or IRIS_ARTIFACT_DIR (local disk, default /tmp/iris-artifacts)
   - IRIS_SCHEDULER_MODE=recording|eventbridge and IRIS_EB_TARGET_ARN/ROLE_ARN/SCHEDULE_GROUP/DLQ_ARN
-  - IRIS_APPROVAL_TTL_S, IRIS_DEADLINE_MARGIN_MS
+  - IRIS_APPROVAL_TTL_S, IRIS_DEADLINE_MARGIN_MS, IRIS_MAX_CLOCK_SKEW_MS
   - IRIS_AUDIT_LLM_REQUESTS (default off): store each full LLM request as an artifact
 """
 
@@ -77,6 +77,12 @@ DEFAULT_ARTIFACT_DIR = f"{tempfile.gettempdir()}/iris-artifacts"
 
 DEFAULT_DEADLINE_MARGIN_MS = 5000
 """Safety margin subtracted from Lambda's remaining time when deriving deadline_at."""
+
+DEFAULT_MAX_CLOCK_SKEW_MS = 2000
+"""Largest clock difference between two workers, or a worker and the journal, to tolerate."""
+
+LEASE_SLACK_S = 1.0
+"""Time the lease outlives Lambda's hard kill, on top of the clock skew."""
 
 DEFAULT_COMPACT_TOKEN_THRESHOLD = 2000
 """Projected-token threshold for the default compaction policy (~8k characters)."""
@@ -241,6 +247,7 @@ class Runtime:
     approval_ttl_s: float = APPROVAL_DEFAULT_TTL_S
     budget: ExecBudget = field(default_factory=ExecBudget)
     deadline_margin_ms: int = DEFAULT_DEADLINE_MARGIN_MS
+    max_clock_skew_ms: int = DEFAULT_MAX_CLOCK_SKEW_MS
     summarizer: Summarizer | None = None
     compaction_policy: CompactionPolicy | None = None
     on_close: Callable[[], None] | None = None
@@ -254,6 +261,15 @@ class Runtime:
         """Release host resources (the warm Postgres connection) when available."""
         if self.on_close is not None:
             self.on_close()
+
+    @property
+    def lease_padding_s(self) -> float:
+        """Seconds the lease outlives `deadline_at`.
+
+        `deadline_at` is the Lambda kill time minus `deadline_margin_ms`, so the lease
+        expires `max_clock_skew_ms` plus one second after the kill (SPEC §3.1).
+        """
+        return (self.deadline_margin_ms + self.max_clock_skew_ms) / 1000.0 + LEASE_SLACK_S
 
     def drive_deps(self) -> DriveDeps:
         """Build DriveDeps for one drive() call from this runtime."""
@@ -273,6 +289,7 @@ class Runtime:
             compaction_policy=self.compaction_policy,
             audit_requests=self.audit_requests,
             agent_id=self.agent_id,
+            lease_padding_s=self.lease_padding_s,
         )
 
 
@@ -553,6 +570,13 @@ def build_runtime(env: Mapping[str, str] | None = None) -> Runtime:
     model_mode = cfg.get("IRIS_MODEL_MODE", "mock").strip().lower()
     approval_ttl_s = _float_env(cfg, "IRIS_APPROVAL_TTL_S", APPROVAL_DEFAULT_TTL_S)
     deadline_margin_ms = _int_env(cfg, "IRIS_DEADLINE_MARGIN_MS", DEFAULT_DEADLINE_MARGIN_MS)
+    max_clock_skew_ms = _int_env(cfg, "IRIS_MAX_CLOCK_SKEW_MS", DEFAULT_MAX_CLOCK_SKEW_MS)
+    if deadline_margin_ms < 0:
+        msg = "IRIS_DEADLINE_MARGIN_MS must not be negative"
+        raise ValueError(msg)
+    if max_clock_skew_ms < 0:
+        msg = "IRIS_MAX_CLOCK_SKEW_MS must not be negative"
+        raise ValueError(msg)
     compaction_policy, summarizer = _build_compaction(
         cfg, model=model, model_id=model_id, model_mode=model_mode
     )
@@ -575,6 +599,7 @@ def build_runtime(env: Mapping[str, str] | None = None) -> Runtime:
         agent_id=agent.agent_id,
         approval_ttl_s=approval_ttl_s,
         deadline_margin_ms=deadline_margin_ms,
+        max_clock_skew_ms=max_clock_skew_ms,
         summarizer=summarizer,
         compaction_policy=compaction_policy,
         on_close=provider.close,

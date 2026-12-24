@@ -1,6 +1,6 @@
 # iris Specification
 
-Version 0.1.0 (beta). Every record and event in this version carries wire-format version `v: 1`
+Version 0.2.0 (beta). Every record and event in this version carries wire-format version `v: 1`
 (§6).
 
 iris is a tiny, spec-first, serverless-first durable agent core. It consists of:
@@ -40,8 +40,10 @@ and `spec/schema.json` (§6; the runner contract is `spec/conformance/README.md`
   `step.unconfirmed`) after.
 - **Fail closed on ambiguity.** Unsafe interrupted calls are never blindly retried; the model
   receives an enriched `Unconfirmed` result and reconciles via a verification read. Any path that
-  ends or abandons a run, or aborts an execute pass on `replay_diverged`, first marks every unsafe
-  in-flight step (`step.started` with no result) `step.unconfirmed`, in the same atomic append.
+  ends or abandons a run, or ends an execute pass with an error result (`replay_diverged`, a
+  failed script, an exceeded tool-call limit), first marks every unsafe in-flight step
+  (`step.started` with no result) `step.unconfirmed`, in the same atomic append as that result,
+  and the error result lists them (§5.3 Step C, §5.6).
 - **Additive versioning.** Readers ignore unknown fields. Records are never deleted or mutated
   (except the Journal's own offset/lease bookkeeping). Compaction is a record, not a truncation.
 
@@ -82,10 +84,11 @@ and `spec/schema.json` (§6; the runner contract is `spec/conformance/README.md`
 - **Step keys.** Host tool calls get deterministic keys `{run_id}.t{turn}.c{n}`:
   `turn` is the 0-based LLM turn index within the run; `n` is the 0-based sequential
   `tools.call` index across all execute passes in that LLM turn. Only `tools.call` consumes a
-  step number; discovery host calls do not. A call consumes its number even when nothing is
-  journaled for it (unknown or unavailable tool, invalid arguments), so each execute pass
-  records the next free number on its `execute.result` (`next_step_index`) and a later pass of
-  the turn continues from the highest one, never below the count of steps already journaled.
+  step number; discovery host calls do not. A call consumes its number whether or not it is
+  dispatched, including a call answered with an error (unknown or unavailable tool, invalid
+  arguments; §5.4). Each execute pass records the next free number on its `execute.result`
+  (`next_step_index`). A later pass that starts at line 1 begins at the highest `next_step_index`
+  of the turn or one past the highest step number journaled, whichever is greater (§5.4).
 - **Ids.** §2.9 says which id formats are normative.
 - **Run.** A run starts with a `user.message` record and ends with `turn.done` or
   `turn.failed`. `run_id` (on records) groups one run. Approval/delay/deadline resumes continue
@@ -98,13 +101,13 @@ and `spec/schema.json` (§6; the runner contract is `spec/conformance/README.md`
 | Object | Fields | Notes |
 |---|---|---|
 | `Principal` | `tenant_id, actor_id, scopes[]` | External identity (tools, audit, correlation). Journaled, **never** streamed to clients. It carries no credentials, and a stored copy does not authorize anything by itself (§5.8). |
-| `ToolPolicy` | `replay: "safe" or "unsafe" (default "unsafe"), approval: "none" or "required" (default "none"), required_scope: str? ` | Orthogonal replay and approval flags. |
+| `ToolPolicy` | `replay: "safe" or "unsafe" (default "unsafe"), approval: "none" or "required" (default "none"), required_scope: str? ` | Orthogonal replay and approval flags. `required_scope` is valid only with `approval="required"`: a policy with `approval="none"` and a `required_scope` is invalid and MUST be rejected when it is constructed or registered, because nothing would ever check the scope. |
 | `ToolSpec` | `name, description, input_schema, policy, verify_with?, reconcile_note?` | Registry metadata. `verify_with`/`reconcile_note` enrich `Unconfirmed`. `name` must match the safe identifier rule (§2.8). |
 | `SkillSpec` | `name, description, content` | Markdown SOP loaded via `skills.load`. `name` must match the safe identifier rule (§2.8). |
 | `Manifest` | `tools: ToolSpec[], skills: SkillSpec[]` | Announced capability snapshot. |
 | `ManifestDiff` | added/removed/changed tool and skill names | Computed by canonical-comparing specs by name. |
-| `ArtifactRef` | `artifact_id, mime_type, size_bytes, sha256` | Opaque reference into `ArtifactStore`. |
-| `ExecBudget` | `max_llm_turns=8, max_tool_calls_per_turn=16, max_cost_usd=1.0, restart_limit=3, max_wakeups=3, max_deadline_continuations=8, max_output_bytes=32768` | Explicit input to `drive()`. Limits apply per **run**; counters survive compaction (§5.3). |
+| `ArtifactRef` | `artifact_id, mime_type, size_bytes, sha256` | Opaque reference into `ArtifactStore`. The element type of `user.message.attachments`. |
+| `ExecBudget` | `max_llm_turns=8, max_tool_calls_per_turn=16, max_cost_usd=1.0, restart_limit=3, max_wakeups=3, max_deadline_continuations=8, max_output_bytes=32768` | Explicit input to `drive()`. Limits apply per **run**; counters survive compaction (§5.3). The exception is `max_tool_calls_per_turn`: it limits the `tools.call`s of one `execute` call, across its resumes (§5.3). |
 | `RunCounters` | `llm_turns, cost_usd, delay_parks, attempts{turn: n}, deadline_pauses` | Cumulative per-run budget counters checkpointed at compaction. |
 | `Usage` | `prompt_tokens, completion_tokens, total_tokens, cost?` | From OpenRouter response usage. |
 | `ChatMessage` | `role, content?, tool_calls?, tool_call_id?, name?` | OpenAI wire message. |
@@ -130,8 +133,8 @@ Other kernel-generated JSON results returned to the script/model:
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `user.message` | `principal, text, attachments[], message_id?` | Starts a run; supersedes any active park. `message_id` is an optional caller dedupe key for at-least-once delivery (§5.2). |
-| `approval.decision` | `call_id, approved, approver, reason?` | Human decision; `approver` checked against `required_scope`. |
+| `user.message` | `principal, text, attachments: ArtifactRef[], message_id?` | Starts a run; supersedes any active park. `message_id` is an optional caller dedupe key for at-least-once delivery (§5.2). |
+| `approval.decision` | `call_id, approved, approver, reason?` | Human decision; `approver` checked against the run's tenant and `required_scope` (§5.7). |
 | `resume.delay` | `wake_id` | Host wakeup for a delay/deadline park (also expires approval parks). |
 | `cancel` | `principal?, reason?` | Cooperative cancel for a parked or open run. |
 
@@ -159,16 +162,16 @@ All records also have optional `offset`, `ts` and `run_id`.
 | `type` | Fields | Semantics |
 |---|---|---|
 | `session.created` | `session_id, manifest, system_prompt, principal?, model?, agent_id?` | First record. Freezes identity, initial announced manifest, system prompt. |
-| `user.message` | `principal, text, attachments[], message_id?, session_id?, sanitized?, raw_sha256?` | Accepted user input. `session_id` names the session the run started in (§5.8 fork). |
+| `user.message` | `principal, text, attachments: ArtifactRef[], message_id?, session_id?, sanitized?, raw_sha256?` | Accepted user input. `attachments` are journal-only: never projected to the model (§5.9). `session_id` names the session the run started in (§5.8 fork). A writer MUST set it; the schema keeps it optional so that older records stay readable, and a reader falls back as §5.8 says. |
 | `runtime.update` | `diff: ManifestDiff, announced_manifest, rendered_text` | Append-only capability delta announced to the model. |
 | `llm.request` | `generation_id, request, turn, attempt, message_count, messages_sha256, audit?` | Written before calling the model. `request` holds the wire request without its messages (model, settings, tool definitions). `message_count` and `messages_sha256` (§4 canonical JSON, SHA-256) describe the full message list sent; `audit` is an `ArtifactRef` to the full request when request auditing is on (§5.3). |
-| `llm.response` | `generation_id, response (raw wire JSON), usage?, cost_usd, model?, finish_reason?, sanitized?, raw_sha256?` | Raw wire audit plus usage/cost. |
+| `llm.response` | `generation_id, response (raw wire JSON), usage?, cost_usd, model?, finish_reason?, sanitized?, raw_sha256?` | Raw wire audit plus usage/cost. `cost_usd` is finite and never negative: a reported cost is normalised before it is stored (§5.3 B.4). |
 | `assistant.message` | `generation_id?, text, tool_calls[]` | Normalized assistant output. |
 | `step.started` | `step_key, tool, args_hash, attempt, pass_id?` | Intent-first record before tool dispatch. |
-| `step.completed` | `step_key, result?, artifact?, pass_id?, sanitized?, raw_sha256?` | Tool result JSON, or an ArtifactRef when spilled/returned. |
+| `step.completed` | `step_key, result?, artifact?, pass_id?, tool?, args_hash?, sanitized?, raw_sha256?` | Tool result JSON, or an ArtifactRef when spilled/returned. `tool` is set only on a call answered with an error without being dispatched (no `step.started`; §5.4): `args_hash` is then the call's hash, or null when its arguments were not a JSON value. |
 | `step.pending` | `step_key, tool, wake_at, note?, attempt, pass_id?, sanitized?, raw_sha256?` | Tool returned `Pending`; retried after `wake.consumed`. |
 | `step.unconfirmed` | `step_key, tool, args_hash, unconfirmed, reason?, pass_id?` | Unsafe outcome unknown; fail closed with enriched result. `pass_id` is the tool-call id (`tc{seq}`, §5.9) of the `execute` call that made the step, as on the other `step.*` records and `tool.parked`. |
-| `tool.parked` | `call_id, step_key, tool, args, state_blob (base64 str, "" if none), expires_at?, required_scope?, wake_id, stdout, pass_id?, sanitized?, raw_sha256?` | Approval gate with optional sandbox snapshot. `stdout` is what the call printed before the park. |
+| `tool.parked` | `call_id, step_key, tool, args, state_blob (base64 str, "" if none), expires_at?, required_scope?, wake_id, stdout, pass_id?, sanitized?, raw_sha256?` | Approval gate with optional sandbox snapshot. `stdout` is everything the `execute` call printed before the park, across its passes (§5.2). |
 | `approval.decided` | `call_id, decision (approved/rejected), decided_at, approver?, reason?, sanitized?, raw_sha256?` | `approver=None` only for system auto-expiry (`reason="expired"`). |
 | `approval.superseded` | `call_id, reason` | Pending approval abandoned by new input/cancel. |
 | `turn.parked` | `reason (approval/delay), wake_id, wake_at?, call_id?` | Park fence record. |
@@ -177,7 +180,7 @@ All records also have optional `offset`, `ts` and `run_id`.
 | `turn.done` | `stop_reason` | Run terminal record. |
 | `turn.failed` | `error, code?, sanitized?, raw_sha256?` | Run terminal failure record. |
 | `cancel.requested` | `principal?, reason?, sanitized?, raw_sha256?` | Cooperative cancel flag. |
-| `compaction` | `anchor_version, compacted_up_to_offset, summary_messages[], manifest_snapshot, run_counters?, recent_message_ids[], open_run_message_id, open_run_principal, open_run_session_id?, open_run_approval_call_id?, open_run_wake_id?, system_prompt, next_call_seq` | Summary anchor; rows are never deleted. `anchor_version` is `2` (§5.8). `open_run_principal` is the `Principal` of the open run's `user.message`, `null` when there is no open run. `open_run_message_id` is the `message_id` of the `user.message` that started the open run; it is present and `null` when there is no open run or that message had no id. `run_counters` carries the open run's budget counters across the anchor; `recent_message_ids` carries the bounded horizon of accepted `message_id`s so at-least-once dedupe survives compaction. `system_prompt` is the session's frozen prompt and `next_call_seq` the number of the next tool-call id. The three `open_run_*` identifiers are the open run's origin session, latest approval park and latest wake, when it has them. |
+| `compaction` | `anchor_version, compacted_up_to_offset, summary_messages[], manifest_snapshot, run_counters?, recent_message_ids[], open_run_message_id, open_run_principal, open_run_session_id?, open_run_approval_call_id?, open_run_wake_id?, system_prompt, next_call_seq` | Summary anchor; rows are never deleted. `anchor_version` is `2` (§5.8). `open_run_principal` is the `Principal` of the open run's `user.message`, `null` when there is no open run. `open_run_message_id` is the `message_id` of the `user.message` that started the open run; it is present and `null` when there is no open run or that message had no id. `run_counters` carries the open run's budget counters across the anchor; `recent_message_ids` carries the bounded horizon of accepted `message_id`s so at-least-once dedupe survives compaction. `system_prompt` is the session's frozen prompt and `next_call_seq` the number of the next tool-call id. The three `open_run_*` identifiers are the open run's origin session, latest approval park and latest wake, when it has them. `open_run_approval_call_id` is set only while that park's `execute` call has no `execute.result` (§5.2). |
 | `execute.result` | `tool_call_id, content, status, artifact?, next_step_index?, sanitized?, raw_sha256?` | Exact tool-result string fed back to the model for an execute call. `next_step_index` is the step number after the pass's last `tools.call` (§2), null when no pass ran. |
 
 ### 2.6 Client stream events (`ClientStreamEvent` union)
@@ -246,7 +249,9 @@ replacement rule, applied to every string and object key:
    U+FFFD, one for one. A high-then-low pair is the character it encodes.
 3. Nothing else changes.
 
-If two keys of one object become equal, the later one wins. Hashes (`args_hash`,
+If two keys of one object become equal after this replacement, the entry whose **original** key
+sorts greatest by UTF-16 code units (§4 rule 1) wins and the others are dropped, whatever order
+the members arrived in. Hashes (`args_hash`,
 `messages_sha256`), dedupe and replay all use the sanitized text. A record holding text the
 rule changed carries `sanitized: true` and `raw_sha256`, an audit digest of the value as
 received; its format is not part of replay. For a model reply the mark is on `llm.response`.
@@ -323,7 +328,8 @@ Durable append-only log with fenced lease, CAS, idempotency, transactional outbo
 - `acquire_lease(session_id, ttl_s, now) -> LeaseToken`: creates the session record if absent;
   returns a token unless another unexpired lease is held (else `LeaseError`). The lease is a
   field of the session record itself, never a separate lock service or advisory lock. TTL in
-  `drive()` is the seconds from `now` to `deadline_at` (floored at 0) plus 5.
+  `drive()` is the seconds from `now` to `deadline_at` (floored at 0) plus `lease_padding_s`, a
+  host setting that defaults to 5 (safety condition: §5.11).
 - `append(session_id, expected_offset, lease_token, idempotency_key, records, stream_events?) ->
   AppendResult`: in **one transaction**: check lease token matches and is unexpired; check
   idempotency key (same payload returns stored `AppendResult(replayed=true)`; different payload
@@ -337,7 +343,7 @@ Durable append-only log with fenced lease, CAS, idempotency, transactional outbo
   `offset < at_offset` by pointer (no row copies); its tail starts at `at_offset`. Raises
   `ConflictError` if the target exists or `at_offset` is out of range. Inherited compactions
   remain visible. A fork starts with no active waits: the core closes an inherited open run
-  before acting on the fork's first input (§5.8).
+  when the fork accepts its first user message (§5.8).
 - `read_from_latest_compaction(session_id) -> Rehydration(compaction?, records, tail_offset)`:
   latest `CompactionRecord` with `offset < tail`; `records` are those with
   `offset > compaction.offset` (all records if none). O(tail) rehydration.
@@ -357,7 +363,10 @@ outbox), eliminating journal/stream split-brain. Stream id is `session_id` in th
 
 - `Sandbox.supports_snapshot: bool`.
 - `Sandbox.open(context: SandboxContext) -> SandboxSession`: a scoped session that is closed
-  after use; context carries `session_id`, `host_functions` (logical names) and `ExecLimits`.
+  after use; context carries `session_id`, `host_functions` (logical names), `ExecLimits` and an optional
+  `deadline_at` (timestamp, §2). A session MUST NOT keep executing a pass past `deadline_at`; it
+  shortens its wall-time limit to the time left before it, and ends the pass as `Failed` when it
+  cannot finish in time.
   Sessions are disposable; no script state may survive `close()` or leak across opens.
 - `SandboxSession.execute(code, bridge, state_blob=None) -> SandboxResult`.
 - `HostBridge.call(fn_name, args) -> JSON value` — every host call crosses here; calls are strictly
@@ -421,19 +430,34 @@ the model sees an unfamiliar conversation.
 
 ### 3.4 `ModelClient`
 
-`complete(request: ChatRequest) -> ModelResult(raw_request, raw_response, response, events,
-cost_usd?)`. Must send exactly the request's wire form (§2.10: `null` members omitted) as the
+`complete(request: ChatRequest, deadline_at?) -> ModelResult(raw_request, raw_response, response,
+events, cost_usd?)`. `deadline_at` is the invocation's deadline (absent when it has none); a client
+that honors it ends the whole call, retries and backoff sleeps included, before that instant and
+otherwise fails with a retryable `ModelCallError` instead of starting a call that cannot finish.
+The deadline is not part of the wire request. A client that takes no deadline is called without
+one (the §5.11 condition then rests on its own timeouts). Must send exactly the request's wire form (§2.10: `null` members omitted) as the
 body (transport headers are free), never stream directly to clients, and return text deltas as
-`ModelEvent` (`model.text_delta`, `model.generation_aborted`) so the loop stamps
-`generation_id` and commits stream events atomically. Failures raise `ModelCallError` carrying
-any raw payloads, partial events and `retryable`.
+`ModelEvent` (`model.text_delta`) so the loop stamps `generation_id` and commits the stream event atomically.
+This version does not stream tokens: `complete` returns only when the whole reply is available, so
+a client sees no text before the model call has finished and gains no time-to-first-token. `events`
+holds at most one `model.text_delta`, carrying the whole reply text (none when the text is empty,
+for instance a reply of tool calls only). A successful result carries no `model.generation_aborted`;
+the core commits one as `generation.aborted` unchanged if it is given one. Failures raise
+`ModelCallError` carrying any raw payloads and `retryable`; events it carries are discarded.
+
+One narrow exception to "exactly the request's wire form": a client whose provider requires
+alternating roles MAY merge adjacent messages of the same role before sending (§5.9 rule 5). It
+joins their `content` in order, separated by one blank line (`"\n\n"`). It merges only `system`,
+`user` and `assistant` messages without `tool_calls`, never a `tool` message. Every hash, including
+`messages_sha256`, is computed on the unmerged request, so merging never changes the journal.
 
 ### 3.5 `ToolRegistry`, `ToolHandler`, `ArtifactStore`
 
 - `ToolRegistry`: `manifest()`, `get_tool(name)`, `get_handler(name)`, `search_tools(query)`,
   `list_skills()`, `get_skill(name)`. May change between turns.
 - `ToolHandler = (args: JSON object, ctx: ToolContext) -> JSON value | Pending | ArtifactRef`;
-  `ToolContext(principal, correlation_id=step_key, session_id?)`.
+  `ToolContext(principal, correlation_id=step_key, session_id?, deadline_at?)`; `deadline_at` is the
+  invocation's deadline, absent when it has none (§5.11).
 - `ArtifactStore`: `put(bytes, mime_type) -> ArtifactRef`, `get(artifact_id) -> bytes`.
 
 ### 3.6 Seams
@@ -494,7 +518,8 @@ iris uses an RFC 8785/JCS-style canonical JSON profile (verified by
      the double of the same mathematical value can differ (`9223372036854775808` against
      `9223372036854775808.0`, which is written `9223372036854776000`); the type decides.
    - NaN, Infinity and -Infinity are rejected, as is a numeral that overflows a double
-     (`1e999`).
+     (`1e999`). A cost reported by a model is normalised before it is stored (§5.3 B.4), so the
+     journal never holds one.
 4. **Arrays** preserve order. Only JSON values (null, boolean, number, string, array, object
    with string keys) and the structured values of §2.10 (in their stored form) are accepted.
    Anything else is rejected.
@@ -508,12 +533,9 @@ iris uses an RFC 8785/JCS-style canonical JSON profile (verified by
 `args_hash(tool, args) = sha256_hex({"tool": tool, "args": args})`.
 
 `spec/conformance/canonical.json` holds `vectors` (value or JSON text, expected canonical text and
-digest) and `reject` (inputs that must fail). Vectors whose number text matters give `input` as
-JSON text, which a runner must decode with exact integers.
-
-`sha256_hex(value) = sha256(utf8(canonical_json(value)))`.
-
-`args_hash(tool, args) = sha256_hex({"tool": tool, "args": args})`.
+digest), `reject` (inputs that must fail) and `sanitize` (inputs that §2.8 sanitizes before they
+are canonicalized). Vectors whose number text matters give `input` as JSON text, which a runner
+must decode with exact integers.
 
 ---
 
@@ -530,7 +552,8 @@ Each invocation is one synchronous step; it never sleeps and never waits for a h
 ### 5.1 Entry, lease and rehydration
 
 1. `now = clock.now()`; `token = journal.acquire_lease(session_id, ttl_s, now)` where
-   `ttl_s = max(seconds from now to deadline_at, 0) + 5`. On `LeaseError` return
+   `ttl_s = max(seconds from now to deadline_at, 0) + lease_padding_s` (`lease_padding_s` is a host
+   setting, default 5 seconds; without a `deadline_at` the TTL is 300 seconds). On `LeaseError` return
    `SessionBusy(reason="lease_held")`.
 2. In a `finally`, release the lease (ignore `LeaseError`).
 3. Load `Rehydration = journal.read_from_latest_compaction(session_id)`; derive session state
@@ -542,15 +565,22 @@ Each invocation is one synchronous step; it never sleeps and never waits for a h
    - active park: determine from the latest park record (`turn.parked` / `turn.paused`) that has
      not been cleared by a later `wake.consumed`, `approval.decided`, `approval.superseded`,
      `user.message`, `cancel.requested`, `turn.done` or `turn.failed`.
-   - open-run budget counters: start from `compaction.run_counters`, then add one LLM turn per `llm.request`, its `cost_usd`
-     per `llm.response` (negative costs clamp to 0; non-finite costs count as the full budget),
-     one delay park per `turn.parked(reason="delay")`, and the highest `attempt` per turn.
+   - open-run budget counters: start from `compaction.run_counters`, then add one LLM turn per distinct turn index that received an `llm.response` (the turn is that of the `llm.request` with the same `generation_id`; retries of the same turn count once), the stored `cost_usd`
+     of each `llm.response` (already finite and not negative, §5.3 B.4),
+     one delay park per `turn.parked(reason="delay")`, the highest `attempt` per turn, and
+     `deadline_pauses` (one per `turn.paused`, back to 0 at the progress records of §5.3).
    - frozen values: the system prompt (`session.created.system_prompt`) and the tool-call
      counter are session-wide. A compaction anchor carries both (`system_prompt`,
      `next_call_seq`); nothing behind the anchor is ever read, and the currently configured
      prompt is never substituted.
-4. Any `ConflictError`, `LeaseError` or `IdempotentReplayError` during appends returns
-   `SessionBusy`; nothing is left half-committed because every commit is atomic.
+4. A `ConflictError` or `LeaseError` during appends returns `SessionBusy`; nothing is left
+   half-committed because every commit is atomic. An `IdempotentReplayError` (an idempotency key
+   reused with a different payload) is not a busy session: the key carries the lease token (step
+   5), so a fenced worker never produces it. It means the core was not deterministic or the
+   journal is faulty, and a retry would fail the same way. `drive()` then raises a distinct
+   integrity error (`JournalIntegrityError`, code `journal_integrity`), neither retryable nor
+   mapped to an outcome, after releasing the lease. A host maps it to a failure it does not
+   retry and logs it as an error.
 5. Append calls use deterministic `idempotency_key` values derived from
    **session/offset/lease token/action**, so retries of an ambiguous commit dedupe while a
    stale worker whose lease was fenced can never have its append deduped against the new
@@ -622,9 +652,10 @@ with no append.
 - A decision acts only on its own approval (`call_id`). It never resumes a `deadline` or
   `delay` park and is not a generic resume.
 - **Redelivered decision (crash recovery).** It acts only if the run is open and not parked,
-  `approval.decided` exists, and `call_id` is the call of that run's latest approval park (an
-  anchor names it in `open_run_approval_call_id`). A decision for an earlier park or another
-  run never changes anything. It then resumes the run exactly as the first delivery would
+  `approval.decided` exists, `call_id` is the call of that run's latest approval park (an
+  anchor names it in `open_run_approval_call_id`) and that park's `execute` tool call has no
+  `execute.result` yet. A decision for an earlier park, for a call that already has its
+  result, or for another run never changes anything. It then resumes the run exactly as the first delivery would
   have: the execute pass is re-entered (§5.4), an approved call that has not started is
   dispatched once, completed steps are not re-dispatched, an interrupted `unsafe` step
   becomes `step.unconfirmed`, the script continues and the run loop goes on. Recovery never
@@ -655,7 +686,11 @@ tool call identified by the active park (the assistant message's tool call has n
   decided park is non-empty, decode base64 into `state_blob` for `session.execute()`. This
   holds for every later pass of that call (after a delay or a crash too). The script continues
   at the parked call, so the bridge takes its cursor from that park's `step_key` (§5.4), and
-  `stdout` printed before the park (`tool.parked.stdout`) is prepended to the pass's output.
+  the call's earlier stdout (`tool.parked.stdout` of that park, which already holds everything
+  printed since the call began) is prepended, with no separator, to the output of the resumed
+  pass. A second `tool.parked` of the same call (§5.7) and the final `execute.result` therefore
+  carry the text of all passes. Without a snapshot nothing is prepended: the replayed script
+  prints its earlier text again.
 - Otherwise `state_blob=None`: replay from line 1 with cached step results.
 
 For an approved call, the bridge executes the approved step (no second approval). For a
@@ -673,7 +708,9 @@ pass (and before each retry dispatch):
   `turn.failed(error="deadline_continuations_exceeded", code="deadline_continuations_exceeded")`
   + stream `turn.failed` and return `TurnFailed`. `deadline_pauses` counts consecutive
   `turn.paused` records without progress: it is reset to 0 by `llm.response`,
-  `step.completed`, `step.unconfirmed`, `step.pending` and `execute.result`, starts at 0
+  `step.completed`, `step.unconfirmed`, `step.pending` and `execute.result`, except a
+  `step.completed` that carries `tool` (a call answered without dispatch, §5.4), which is not
+  progress; it starts at 0
   for a new run and is carried in `RunCounters` across compaction.
   Otherwise, if `now >= deadline_at`, append `turn.paused(reason="deadline",
   wake_id=ids.new_id("wake"), deadline_at=deadline_at as a timestamp (§2))` + stream
@@ -682,13 +719,20 @@ pass (and before each retry dispatch):
 - **Budget checks** (turn and cost budgets gate model calls only; an execute pass already
   authorised by a model reply runs under the sandbox and execution limits):
   - LLM turns: let `t` and `cost` be the current run's cumulative counters (§5.1 step 3:
-    anchor checkpoint + tail, so compaction never resets them). If `t >= budget.max_llm_turns`
+    anchor checkpoint + tail, so compaction never resets them). `t` is the number of distinct
+    turn indexes that received an `llm.response`; the turn about to be requested is the active
+    turn and is admitted while `t < max_llm_turns`. A request that got no response (a retryable
+    `ModelCallError`, or a crash) does not consume a turn; retries are bounded by `restart_limit`
+    instead. If `t >= budget.max_llm_turns`
     or `cost >= budget.max_cost_usd`, append `turn.done(stop_reason="budget_exhausted")` +
     stream `turn.done`, return `TurnDone(stop_reason="budget_exhausted")`. A call's cost is
     known only after it returns, so a run can overshoot `max_cost_usd` by at most one model
-    call. A response cost that is negative counts as 0; NaN/infinity counts as the full budget.
-  - Host calls: each execute pass allows at most `budget.max_tool_calls_per_turn` `tools.call`
-    invocations; exceeding it aborts the pass with an error execute.result (see 5.6).
+    call.   - Host calls: one `execute` call allows at most `budget.max_tool_calls_per_turn` `tools.call`
+    invocations, counted across all its passes and resumes (a snapshot resume counts the calls its
+    earlier passes made, a replay counts them again from line 1, so both give the same total; calls
+    answered with an error count). It is not a per-run or per-LLM-turn limit: an assistant message
+    with several `execute` calls allows that many for each. Exceeding it aborts the pass with an
+    error execute.result (see 5.6).
 
 #### Step A — Runtime update (before each LLM call)
 
@@ -716,8 +760,7 @@ If the diff is non-empty:
    compaction anchor hides every earlier request, `t` continues after the turns counted in
    `run_counters.attempts`, so step keys are never reused.
    `generation_id = ids.new_id("generation")`; `attempt =` highest attempt recorded for
-   this run and turn (from the counters) + 1. If `attempt > budget.restart_limit` (same step
-   key `{run_id}.t{t}.llm`), append `turn.failed(error="restart_limit_exceeded",
+   this run and turn (from the counters) + 1. If `attempt > budget.restart_limit`, append `turn.failed(error="restart_limit_exceeded",
    code="restart_limit_exceeded")` + stream `turn.failed`, return `TurnFailed`.
 3. Append `llm.request(generation_id, request, turn=t, attempt=attempt, message_count,
    messages_sha256, audit?)` **before** dispatch. `request` is the wire request without
@@ -730,15 +773,24 @@ If the diff is non-empty:
    store fails the invocation as a failed output spill does (nothing is appended and the model
    is not called).
 4. Call `model.complete(request)`.
-   - On `ModelCallError`: append (records may be empty) stream `generation.aborted(
-     generation_id, reason=message)`. If `error.retryable` and `attempt < restart_limit`, retry
+   - On `ModelCallError`: append (records may be empty) the stream-only event `generation.aborted(
+     generation_id, reason=message)`, which marks the attempt as failed. If `error.retryable` and `attempt < restart_limit`, retry
      this LLM turn (new `generation_id`, attempt+1). Otherwise append `turn.failed(error=message,
-     code="llm_error")` + stream `turn.failed`, return `TurnFailed`.
-   - On success: `ModelTextDelta` events become `text.delta`; `ModelGenerationAborted` becomes
-     `generation.aborted`. Append in one atomic commit: `llm.response(generation_id,
-     response=raw_response, usage=response.usage, cost_usd=cost, model=response.model,
-     finish_reason=...)`, `assistant.message(generation_id, text, tool_calls)`, and the stream
-     events. `cost` = `ModelResult.cost_usd` if set else `usage.cost` else `0.0`.
+     code="llm_error")` + stream `turn.failed`, return `TurnFailed`. Hence the terminal code
+     depends on how the attempts ended: when attempt number `restart_limit` ends in a
+     `ModelCallError` (non-retryable, or retryable with the limit reached) the code is
+     `llm_error`; when the attempts ended without a recorded error (a crash after `llm.request`)
+     and a redelivery computes `attempt > restart_limit`, the code is `restart_limit_exceeded`.
+   - On success: the model events (§3.4: at most one `model.text_delta`) become `text.delta`
+     stream events stamped with `generation_id`. Append in one atomic commit: `llm.response(
+     generation_id, response=raw_response, usage=response.usage, cost_usd=cost,
+     model=response.model, finish_reason=...)`, `assistant.message(generation_id, text,
+     tool_calls)`, and the stream events. `text` is the reply's `content`, or empty when it has
+     none; other reply fields (such as reasoning) are kept only in the raw `response`.
+     `cost` = `ModelResult.cost_usd` if set else `usage.cost` else `0.0`, then normalised before it
+     is stored: NaN or an infinity (either sign) becomes `budget.max_cost_usd`, so the run stops at
+     the next budget check; a negative value becomes `0.0`, so it cannot offset real spend. The
+     stored `cost_usd` is the only value that counters (§5.1 step 3) and budget checks read.
 5. If `assistant.message.tool_calls` is empty: append `turn.done(stop_reason="assistant")` +
    stream `turn.done`, return `TurnDone(stop_reason="assistant")`.
 6. Otherwise process each tool call in order. Only `execute` is valid:
@@ -757,7 +809,7 @@ If the diff is non-empty:
 
 1. Check cancel and deadline (above). Turn and cost budgets do not apply to a pass.
 2. Open a sandbox session with `SandboxContext(session_id, host_functions=<the five names of
-   §3.3>, limits=...)`, call `execute(code, bridge, state_blob)` on it, and close it.
+   §3.3>, limits=..., deadline_at=<the invocation's deadline, when it has one>)`, call `execute(code, bridge, state_blob)` on it, and close it.
    - `state_blob` is the snapshot decoded from `tool.parked.state_blob` when resuming an
      approval park on a snapshot sandbox; otherwise `None`.
    - `ParkExecutionError` escaping a non-conforming adapter is treated as
@@ -776,7 +828,16 @@ If the diff is non-empty:
    - `Failed(error, stdout, _)`: the content is
      `canonical_json({"status":"error","error":error,"stdout":stdout})`, `status="error"`,
      capped and spilled exactly like a `Completed` envelope; continue the run loop (the model
-     sees the error).
+     sees the error). An execute pass that ends in an error `execute.result` (this one, an
+     `invalid_output` envelope, or the tool-call limit of §5.6) first marks every unsafe step
+     of that `execute` call that has `step.started` and no `step.completed`,
+     `step.pending` or `step.unconfirmed` as `step.unconfirmed`, in the same append as the
+     `execute.result`, before the model can act again. When there is at least one such step,
+     the content carries a top-level member `"unconfirmed": [Unconfirmed, ...]`, one entry for
+     each unconfirmed step of the call in step order (the shape of `ReplayDiverged.unconfirmed`,
+     §5.6); with none, the member is absent. The envelope is capped as above, and when it is
+     spilled the capped content keeps `unconfirmed` at its top level beside `truncated`, never
+     only inside the artifact or the preview, so large output cannot hide it.
    - `Parked(pending_call, state_blob)`: approval parking (5.7).
 3. After a normal `Completed` pass (not failed/parked): verify replay completeness — every
    journaled step_key of this execute call, from the pass's starting cursor on (§5.4), must have
@@ -823,30 +884,40 @@ or without a result, MUST match the recomputed tool and `args_hash`; otherwise f
    - Otherwise: raise `AbortPassError("delay_park", payload={"step_key", "wake_at", "note"})`
      without dispatching (idempotent re-park after a crash).
 4. **Interrupted in-flight** (`step.started` exists with no completion/pending/unconfirmed):
-   - `attempts = number of step.started records for step_key` (plus pending attempts).
+   - `attempts = number of step.started records for step_key`.
    - `replay == "safe"`: if `attempts >= budget.restart_limit`, append
      `step.completed(result={"status":"error","code":"restart_limit_exceeded",...})` and return
      it. Otherwise append a new `step.started(attempt=attempts+1)` + stream `tool.started` and
      dispatch.
    - `replay == "unsafe"` (default): append `step.unconfirmed(step_key, tool, args_hash,
      Unconfirmed(correlation_id=step_key, verify_with=spec.verify_with,
-     reconcile_note=spec.reconcile_note), reason="worker_interrupted")` + stream
+     reconcile_note=spec.reconcile_note), reason="worker_interrupted")`. Wherever an `Unconfirmed`
+     is built, `verify_with` and `reconcile_note` are null when the tool is no longer registered,
+     and such a tool counts as `unsafe`. + stream
      `tool.completed(status="unconfirmed")`; raise `AbortPassError("unconfirmed",
      payload=unconfirmed)`. Never re-dispatch.
 5. **Parked / fresh** (no step record, or only `tool.parked` for `step_key`):
-   - Resolve `ToolSpec` and handler; unknown tool or missing handler returns an error JSON
-     without journaling `step.started`.
-   - If `policy.approval == "required"`: look for `tool.parked` for `step_key`.
-     - No parked record yet (fresh call): raise `ParkExecutionError(PendingHostCall(
-       fn="tools.call", args={"name": tool_name, "args": tool_args}, step_key=step_key))`.
-     - Parked record exists with an `approval.decided`:
-       - `approved`: verify `tool.parked.tool/args` match the replayed call (mismatch →
-         `replay_diverged`), then dispatch as a fresh step (`step.started(attempt=1)` before
-         dispatch; policy approval is already satisfied for this step_key).
+   - **A step with a `tool.parked` is resolved from its latest `tool.parked` and that
+     park's decision first, before the tool registry or any `ToolPolicy` is consulted**, so a
+     deployment change between park and resume (a tool removed, or its approval flag dropped)
+     changes nothing a human decided:
+     - No `approval.decided` for it: if `now >= expires_at`, the loop resolves expiry first
+       (5.7); otherwise raise `ParkExecutionError` again with the parked args, whatever the
+       tool's current policy says.
+     - Decided, `approved` or `rejected` (expiry is a rejection with `reason="expired"`): the
+       replayed tool and `args_hash` MUST equal those of the latest `tool.parked`; otherwise
+       fail closed `replay_diverged`, on both branches.
        - `rejected`: return `{"status":"rejected","call_id":call_id,"reason":...}` without
-         dispatch and without `step.started`.
-     - Parked record exists with no decision: if `now >= expires_at`, loop resolves expiry first
-       (5.7); otherwise raise `ParkExecutionError` again with the parked args.
+         dispatch and without `step.started`. The live registry and policy are not consulted,
+         so a tool removed since is still answered with the recorded rejection.
+       - `approved`: resolve the `ToolSpec` and handler now. An unknown tool or missing handler
+         returns its error JSON without `step.started` (below). Otherwise dispatch as a fresh
+         step (`step.started(attempt=1)` before dispatch; approval is already satisfied for this
+         step_key, whatever the policy says now).
+   - A step with no `tool.parked`: resolve the `ToolSpec` and handler; an unknown tool or
+     missing handler returns its error JSON without `step.started` (below). If
+     `policy.approval == "required"`, raise `ParkExecutionError(PendingHostCall(fn="tools.call",
+     args={"name": tool_name, "args": tool_args}, step_key=step_key))`.
    - Fresh dispatch (`approval == "none"` or approved):
      1. Append `step.started(step_key=step_key, tool=tool_name, args_hash=args_hash,
         attempt=attempt)` + stream `tool.started` **before** calling the handler.
@@ -875,6 +946,20 @@ or without a result, MUST match the recomputed tool and `args_hash`; otherwise f
           `step.completed(result={"status":"error","code":"restart_limit_exceeded",...})` +
           stream `tool.completed(status="error")` and return the error JSON.
 
+**Calls answered without dispatch.** A `tools.call` answered with `unknown_tool`,
+`tool_unavailable` or `invalid_arguments` (arguments that are not a JSON value, §2.8) has
+consumed its step number (§2) and is journaled so that a replay returns the same error even if
+the registry has changed meanwhile: append `step.completed(step_key, result=<the error JSON>,
+tool=tool_name, args_hash=..., pass_id)`, with no `step.started`. `args_hash` is the call's hash,
+or null when the arguments cannot be canonicalised. No stream event is emitted (as before, the
+client stream shows nothing for these calls). Such a record is not a dispatch: it is not an
+attempt, and it is not progress for `deadline_pauses` (§5.3). On replay of a step key with such
+a record, the replayed tool MUST equal `tool` and the replayed `args_hash` MUST equal the
+recorded one (a null one requires the replayed arguments to still not be a JSON value), else
+`replay_diverged`; the recorded `result` is returned and the tool is not resolved again. If the
+step key has any other `step.*` or `tool.parked` record and the replayed arguments are not a
+JSON value, that is `replay_diverged`, not `invalid_arguments`.
+
 ### 5.5 Replay rules summary
 
 | Journal state for `step_key` | Tool policy | Action |
@@ -886,8 +971,10 @@ or without a result, MUST match the recomputed tool and `args_hash`; otherwise f
 | `step.pending` without `wake.consumed` | any | Re-park (`delay_park`) without dispatch. |
 | `step.started` only (crash) | `safe` | Re-execute as attempt+1; at restart_limit return restart_limit error. |
 | `step.started` only (crash) | `unsafe` | Append `step.unconfirmed`; abort pass with enriched `Unconfirmed`. |
-| `tool.parked`, approved | any | Dispatch as a normal journaled step. |
-| `tool.parked`, rejected/expired | any | Return rejection JSON to script; no dispatch. |
+| `tool.parked`, undecided | any, now | Expiry (5.7) or re-park; the live policy is not consulted. |
+| `tool.parked`, approved | any, now | Verify tool + args_hash (mismatch → `replay_diverged`); dispatch as a normal journaled step, or the missing-tool error. |
+| `tool.parked`, rejected/expired | any, now | Verify tool + args_hash (mismatch → `replay_diverged`); return rejection JSON to script; no dispatch; the live registry is not consulted. |
+| `step.completed` with `tool` | any, now | Verify tool + args_hash (null: arguments still not JSON); return the recorded error; no dispatch. |
 | none | `approval="required"` | Park for approval (`ParkExecutionError`). |
 | none | `approval="none"` | Dispatch with `step.started` first. |
 
@@ -907,8 +994,12 @@ and verification reads can trace it.
 - `reason="replay_diverged"`: append `execute.result(tool_call_id, content=canonical_json(
   ReplayDiverged(...)), status="replay_diverged")`; continue the run loop. `unconfirmed` lists the
   pass's unconfirmed steps, those marked by this abort (§1) included.
-- Tool-call budget exceeded: append `execute.result(tool_call_id, content=canonical_json({"status":
-  "error","code":"max_tool_calls_per_turn"}), status="error")`; continue the run loop.
+- Tool-call budget exceeded (or any other abort reason not listed above): append
+  `execute.result(tool_call_id, content=canonical_json({"status":"error",
+  "code":"max_tool_calls_per_turn"}), status="error")`; continue the run loop. As for `Failed`
+  (§5.3 Step C), each unsafe step of the call left in flight is first marked
+  `step.unconfirmed` (`reason="pass_failed"`) in the same append, and the content carries the
+  top-level `unconfirmed` array.
 
 ### 5.7 Parking, approval and wake fencing
 
@@ -920,7 +1011,8 @@ and verification reads can trace it.
 3. `state_blob_b64` = standard base64 (RFC 4648 §4, padded) of `state_blob`, or `""` if there is
    none.
 4. In one atomic append write `tool.parked(call_id, step_key, tool, tool_args, state_blob_b64,
-   expires_at, required_scope, wake_id, stdout)` and `turn.parked(reason="approval", wake_id,
+   expires_at, required_scope, wake_id, stdout)` (`stdout` is the call's stdout so far: what
+   earlier passes printed (§5.2) followed by what this pass printed) and `turn.parked(reason="approval", wake_id,
    wake_at=expires_at, call_id)`, plus stream events `tool.parked`, `approval.requested`
    (with args + required_scope + expires_at) and `turn.parked(reason="approval", wake_id,
    wake_at=expires_at, call_id)`.
@@ -942,15 +1034,36 @@ append `approval.decided(call_id, decision="rejected", approver=None, reason="ex
 decided_at=now)` and resume the pass; the bridge returns the rejection JSON. Expired approvals
 never execute. A `UserMessage` or `Cancel` while parked simply supersedes the approval.
 
-**Authorization.** A set `required_scope` must be present in `approver.scopes`; otherwise append
-nothing and return `InputRejected(code="forbidden", error="approver lacks required scope",
-session_id)`. The session stays parked and a later valid decision resumes it.
+**Authorization.** A decision for a live approval park is authorized only when both hold:
+1. `approver.tenant_id` equals the tenant of the open run's principal (the principal of the
+   run's `user.message`, or the anchor's `open_run_principal` when that message is behind it).
+   A run whose principal is unknown fails this check. A host MAY opt out (`allow_cross_tenant_approval`,
+   default off) for platform administrators who decide across tenants.
+2. A set `required_scope` is present in `approver.scopes`.
+
+Otherwise append nothing and return `InputRejected(code="forbidden", error, session_id)` with
+`error="tenant_mismatch"` when check 1 fails (it is evaluated first) and
+`error="approver lacks required scope"` when check 2 fails. The session stays parked and a later
+valid decision resumes it. A host edge that binds approver identities may check the tenant again
+before calling `drive()`; the core check does not depend on it.
 
 ### 5.8 Compaction and rehydration
 
 - `CompactionRecord.run_counters` checkpoints the open run's budget counters on the anchor.
-- The anchor (`anchor_version` 2) carries everything a reader needs from before it, so no
-  input ever reads records behind the latest anchor.
+- **Boundary.** A compaction anchor MAY be appended only when the session is idle or strictly
+  between completed turns: there is no active park or pause (approval, delay or deadline), no
+  `execute` tool call without its `execute.result`, no final assistant answer without its
+  `turn.done`, no `step.started` or `step.pending` without a result, no `llm.request`
+  without its `llm.response`, and no `cancel.requested` in the open run. Every compactor, in
+  `drive()` or outside it, MUST check this on the records it read and append with `expected_offset` set to that tail (the reference exposes the check
+  as `compaction_allowed`). One exception: a drive that compacts right before appending its
+  own next `llm.request` supersedes an unanswered earlier request, a crashed or failed
+  attempt, so that request does not block it. An anchor outside this boundary hides
+  `tool.parked`, `step.*` and assistant records that a later input still needs.
+- The anchor (`anchor_version` 2) carries what a reader needs about the closed history behind
+  it (summary, manifest, counters, accepted message ids, the open run's identity), so no input
+  reads records behind the latest anchor. It carries no park, step or pending-call state, which
+  is why the boundary above is required.
 - `CompactionRecord` is appended as a normal record at offset `C`, normally with
   `compacted_up_to_offset = C - 1`. It summarizes all records with
   `offset <= compacted_up_to_offset`.
@@ -959,22 +1072,32 @@ session_id)`. The session stays parked and a later valid decision resumes it.
 - `open_run_principal` preserves the open run's caller identity past the anchor: tools receive
   it as `ToolContext.principal`. It is identity only, for tools, audit and correlation. It
   holds no token, secret or expiry and does not authorize by itself: approval scope checks use
-  the deciding input's `approver`, and any credential, expiry or revocation check MUST run
+  the deciding input's `approver` (tenant and scope, §5.7), and any credential, expiry or revocation check MUST run
   against current state at dispatch.
 - A reader MUST fail explicitly, appending nothing, when the latest anchor's `anchor_version`
   is missing or not `2`, or lacks a field that version requires. Anchors are not migrated.
 - **Fork.** A fork inherits no active wait. If its open run started in another session
-  (`user.message.session_id`, or `open_run_session_id` on an anchor), the fork's first input
-  closes it in one append before anything else: `approval.superseded` and `wake.consumed`
+  (`user.message.session_id`, or `open_run_session_id` on an anchor), the fork owns nothing of
+  it, so only a new `UserMessage` acts on it. `ResumeDelay`, `ApprovalDecision` and `Cancel`
+  return `NoOp` (`stale_wake`, `stale_approval` and `idle`), and a `UserMessage` whose
+  `message_id` was already accepted returns `NoOp(duplicate_message)`; each of these appends
+  nothing, evaluates no authorization, and reports no park (`park_reason`, `wake_id` and
+  `wake_at` are null even though the inherited log shows one). The fork's first other
+  `UserMessage` closes the inherited run in one append, before its own `user.message`: `approval.superseded` and `wake.consumed`
   with reason `fork_parent_in_flight`, an `execute.result` for every unanswered execute call
   (`status="error"`, content `{"status":"superseded","code":"forked_in_flight","detail",
   "in_flight":[{step_key, tool}]}`; an unconfirmed step's entry adds its `Unconfirmed`
   fields), then `turn.failed(error="fork_closed_inherited_run",
   code="fork_closed_inherited_run")` (+ stream `turn.failed`).
-  The input is then handled against the closed run: nothing of the parent's is executed on the
-  fork, and the status does not say any effect was rolled back. A redelivered `message_id`
-  of the inherited run is a duplicate `NoOp`, so a fork cannot replay a crashed run; send a
-  new message instead.
+  A writer MUST set `user.message.session_id` (§2.5). A reader that finds it missing on the
+  open run's `user.message` MUST use the session id of the log's `session.created` record
+  instead; a fork's log starts with its parent's `session.created`, so the run then reads as
+  inherited and is closed rather than executed (a run the fork itself started, by a writer that
+  omitted the field, is closed too: the fail-safe direction).
+  Then the message is handled against the closed run (it appends its `user.message` and starts its
+  own run). Nothing of the parent's is executed on the fork, and the status does not say any
+  effect was rolled back. A fork cannot replay a crashed run: a redelivered `message_id` of the
+  inherited run is a no-write `NoOp`; send a new message instead.
 - Rows are **never deleted or updated**. `fork()` and audit rely on the full log.
 - Within one drive, once an anchor is appended the projection starts at that anchor (the
   anchor's summary stands in for everything before it), so later turns do not re-walk
@@ -1001,9 +1124,12 @@ wire-valid OpenRouter request:
 
 1. First message: `role="system"` with the frozen session system prompt. Next the static
    single `execute` tool definition (frozen for the session's lifetime).
-2. If compacted: prepend `summary_messages` after the system message.
+2. If compacted: prepend `summary_messages` after the system message. Only messages with role
+   `system`, `user` or `assistant`, no tool calls and non-empty content are kept.
 3. Map records to messages in order:
-   - `user.message` → `user` message with `text` (non-empty; placeholder if empty).
+   - `user.message` → `user` message with `text` (the placeholder when it is empty). Its
+     `attachments` are journal-only references: they are never projected to the model in this
+     version.
    - `runtime.update` → `user` message whose content is `rendered_text` (never a mid-thread
      `system` message).
    - `assistant.message` → `assistant` message with non-empty `text` content and/or
@@ -1015,8 +1141,29 @@ wire-valid OpenRouter request:
    synthetic non-empty tool result: `{"status":"interrupted"}` normally, `{"status":"superseded"}`
    when the call was approval-superseded, or the stored `Unconfirmed` JSON for
    `step.unconfirmed`. Extra orphan tool messages are dropped.
-5. No empty content blocks/messages. Consecutive same-role messages are allowed (OpenRouter
-   providers merge them); roles never alternate illegally around tool results.
+5. No empty content blocks/messages. Consecutive same-role messages are allowed and are not
+   merged by the projection: a `user.message` followed by its `runtime.update`, or two
+   `user.message` records with no reply between them (a run abandoned before its first reply),
+   give two `user` messages in a row. `message_count`, `messages_sha256` and every other hash are
+   computed on this unmerged list. A `ModelClient` MAY merge adjacent same-role messages in the
+   body it sends when its provider requires alternation; that is the narrow exception to "exactly
+   the request's wire form" stated in §3.4. Roles never alternate illegally around tool results.
+
+   **Placeholders.** These exact texts replace empty content, byte for byte, and are part of
+   `messages_sha256`:
+
+   | Empty field | Message content |
+   |---|---|
+   | frozen system prompt | `(empty)` |
+   | `user.message.text` | `(empty message)` |
+   | `runtime.update.rendered_text` | `(runtime update)` |
+   | `execute.result.content` | `{}` |
+
+   An `assistant.message` with no text and no tool calls produces no message. A tool call with an
+   empty id gets `call_<i>` and a repeated id gets `<id>-<n>` (`n` from 2, the smallest unused
+   suffix), where `i` is the 0-based position of its `assistant.message` in the records being
+   projected plus the call's 0-based position in that message; the core never writes such ids
+   (rule 6) so this concerns only records from other sources.
 6. Entire (compacted) conversation history is projected so the model sees prior user turns.
    Tool call ids are stable across projection. Model-supplied tool-call ids are opaque and
    may be empty or repeated, so none is journaled on `assistant.message`: each call is given
@@ -1048,6 +1195,19 @@ wire-valid OpenRouter request:
 - Leases are fields of the session record with an expiry, never advisory locks or held connections (safe under
   connection pooling in transaction mode).
 - An implementation must not share a live storage connection across processes.
+- **Lease safety.** A lease protects the journal, not the world: it stops a stale worker's
+  appends, never a request that worker has already sent. Safe use rests on two rules.
+  1. A worker MUST stop touching the world before its lease can expire: lease expiry
+     (`deadline_at` + `lease_padding_s`) MUST be later than the worker's hard kill time plus the
+     maximum clock skew between workers and the journal. Every model, tool and sandbox call MUST
+     be bounded by the time left before `deadline_at`; `deadline_at` reaches them as `ModelClient`
+     (§3.4), `ToolContext` (§3.5) and `SandboxContext` (§3.3) `deadline_at`. A host whose
+     `deadline_at` is the hard kill time minus `margin` therefore sets
+     `lease_padding_s > margin + max_clock_skew`.
+  2. An unsafe tool that needs exactly-once effects MUST deduplicate on `correlation_id` itself:
+     if a worker is paused or killed past the rule above, a second worker can dispatch the same
+     step while the first request is still in flight. A call the model issues again after
+     `Unconfirmed` is a new intent with a new `correlation_id`; the core never reuses the old one.
 - A worker that freezes past its TTL loses the lease: its later appends fail with `LeaseError`
   and cannot corrupt state. Idempotency keys include the lease token, so a stale worker's
   append can never be answered as a replay of the new lease holder's commit; a replayed
@@ -1061,7 +1221,7 @@ stream events:
 
 | Commit | Client stream events |
 |---|---|
-| `llm.response` (+ `assistant.message`) | `text.delta` per model delta (with `generation_id`), `generation.aborted` for aborted model events |
+| `llm.response` (+ `assistant.message`) | at most one `text.delta` (the whole text, with `generation_id`) |
 | LLM failure retry/terminal | `generation.aborted` / `turn.failed` |
 | `step.started` | `tool.started` |
 | `step.completed` / `step.unconfirmed` | `tool.completed` (`status` ok/error/unconfirmed) |
@@ -1069,8 +1229,12 @@ stream events:
 | `turn.parked(delay)` / `turn.paused(deadline)` | `turn.parked` |
 | `turn.done` / `turn.failed` | `turn.done` / `turn.failed` |
 
-Clients resume via `StreamSink.read(stream_id, next_offset)`. Partial generations are discarded
-by `generation_id` on `generation.aborted`. Private journal data never appears in stream events.
+Clients resume via `StreamSink.read(stream_id, next_offset)`. This version does not stream tokens
+(§3.4): the text of a generation arrives as one `text.delta`, in the commit that holds its
+`llm.response`, after the model call has finished, so clients gain no time-to-first-token.
+`generation.aborted` is a stream-only marker that a model attempt failed; no `text.delta` carries
+its `generation_id`, so clients have nothing to discard. Private journal data never appears in
+stream events.
 
 ### 5.13 Journal backend semantics (shared contract)
 
@@ -1115,7 +1279,8 @@ contract suite enforces them:
   (`valid`), and where the schema alone differs, its own verdict (`schema_valid`).
 - Conformance suites live in `spec/conformance/`, shared across ports; the runner contract is
   `spec/conformance/README.md`:
-  - `canonical.json`: canonical JSON and hash vectors, and inputs that must be rejected (§4).
+  - `canonical.json`: canonical JSON and hash vectors, inputs that must be rejected, and inputs
+    that are sanitized first (§2.8, §4).
   - `schema_cases.json`: text and identifier constraints (§2.8).
   - `vectors.json`: `drive()` scenarios (journal in, input, expected outcome and records).
   - `journal.json`: the `Journal` contract (§3.1, §5.13).

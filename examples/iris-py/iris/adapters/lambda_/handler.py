@@ -38,7 +38,7 @@ from iris.adapters.lambda_.events import (
     WakeEvent,
 )
 from iris.adapters.lambda_.runtime import Runtime, get_runtime
-from iris.core.errors import ConflictError, LeaseError
+from iris.core.errors import ConflictError, JournalIntegrityError, LeaseError
 from iris.core.loop import drive
 from iris.core.types import (
     ApprovalDecision,
@@ -586,6 +586,9 @@ def _process(
                 exc.retry_after_ms if exc.retry_after_ms is not None else rt.retry_after_ms
             )
         return exc.status, payload
+    except JournalIntegrityError as exc:
+        logger.exception("journal integrity violation")
+        return HTTP_INTERNAL, _error_payload(HTTP_INTERNAL, exc.code, str(exc))
     except Exception as exc:  # the handler must never crash the invocation
         if _is_retryable_store_error(exc):
             logger.warning("transient store error while processing iris event: %s", exc)
@@ -635,6 +638,9 @@ def _needs_redelivery(response: dict[str, object]) -> bool:
     status = response.get("status")
     if response.get("retryable") is True:
         return True
+    error = response.get("error")
+    if isinstance(error, dict) and error.get("code") == JournalIntegrityError.code:
+        return False
     return isinstance(status, int) and status >= HTTP_INTERNAL
 
 

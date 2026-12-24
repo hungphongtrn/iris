@@ -2419,6 +2419,18 @@
             "max_duration_ms": null,
             "max_recursion_depth": null
           }
+        },
+        "deadline_at": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2625,7 +2637,7 @@
       "type": "object"
     },
     "StepCompleted": {
-      "description": "Tool call finished. `result` is the JSON value, or `artifact` replaces it on spill.",
+      "description": "Tool call finished. `result` is the JSON value, or `artifact` replaces it on spill.\n\n`tool` is set only when the call was answered with an error without being\ndispatched (no `step.started`); `args_hash` is then the call's hash, or null\nwhen its arguments were not a JSON value.\n\nSPEC §2.5, §5.4.",
       "properties": {
         "v": {
           "const": 1,
@@ -2707,6 +2719,30 @@
           "default": null
         },
         "pass_id": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "args_hash": {
           "anyOf": [
             {
               "pattern": "^[^\\u0000]*$",
@@ -3389,7 +3425,7 @@
       "type": "object"
     },
     "ToolPolicy": {
-      "description": "Replay and approval policy for a tool.\n\n`replay`:\n  - \"safe\": pure read or provably idempotent; an interrupted in-flight call may be\n    re-executed on replay.\n  - \"unsafe\" (default): if a worker crashes after `step.started` and before\n    `step.completed`, replay never re-runs it; an enriched `Unconfirmed` result is\n    fed back to the model instead.\n`approval`: \"none\" (default) or \"required\" (human approval must be recorded before\ndispatch). `required_scope`: optional scope the approver's Principal must carry.",
+      "description": "Replay and approval policy for a tool.\n\n`replay`:\n  - \"safe\": pure read or provably idempotent; an interrupted in-flight call may be\n    re-executed on replay.\n  - \"unsafe\" (default): if a worker crashes after `step.started` and before\n    `step.completed`, replay never re-runs it; an enriched `Unconfirmed` result is\n    fed back to the model instead.\n`approval`: \"none\" (default) or \"required\" (human approval must be recorded before\ndispatch). `required_scope`: optional scope the approver's Principal must carry; it is\ninvalid with `approval=\"none\"`, because nothing would ever check it.\n\nSPEC §2.1.",
       "properties": {
         "replay": {
           "default": "unsafe",

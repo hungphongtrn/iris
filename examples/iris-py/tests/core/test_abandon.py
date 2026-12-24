@@ -95,6 +95,7 @@ def test_budget_exhausted_run_marks_a_step_a_failed_pass_left_in_flight() -> Non
 
     assert isinstance(outcome, TurnDone)
     assert outcome.stop_reason == "budget_exhausted"
-    assert harness.record_types("s1")[-3:] == ["execute.result", "step.unconfirmed", "turn.done"]
+    assert harness.record_types("s1")[-3:] == ["step.unconfirmed", "execute.result", "turn.done"]
     (record,) = harness.records_of("s1", StepUnconfirmed)
     assert record.unconfirmed.verify_with == "sap_get_invoice"
+    assert record.reason == "pass_failed"

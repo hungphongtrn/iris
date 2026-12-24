@@ -1,6 +1,6 @@
 {
   "v": 1,
-  "description": "Canonical JSON (iris profile of RFC 8785 / JCS), SPEC 4. A vector gives `value` (a JSON value) or `input` (JSON text). Use `input` when number text matters: integer numerals (no fraction or exponent) must be decoded exactly at any magnitude and every other numeral as an IEEE-754 double. `canonical` is the exact output text and `sha256` the lowercase hex SHA-256 of its UTF-8 bytes.",
+  "description": "Canonical JSON (iris profile of RFC 8785 / JCS), SPEC 4. A vector gives `value` (a JSON value) or `input` (JSON text). Use `input` when number text matters: integer numerals (no fraction or exponent) must be decoded exactly at any magnitude and every other numeral as an IEEE-754 double. `canonical` is the exact output text and `sha256` the lowercase hex SHA-256 of its UTF-8 bytes. `reject` lists inputs that must fail (`reject_description`). `sanitize` lists inputs that SPEC 2.8 sanitizes before they are canonicalized (`sanitize_description`).",
   "vectors": [
     {
       "name": "empty_object",
@@ -235,5 +235,50 @@
       "input": "\"\\ude00\\ud83d\""
     }
   ],
-  "reject_description": "Each entry must be rejected: decoding `input` (JSON text) or building `construct` (the non-finite double named NaN, Infinity or -Infinity) and then canonicalizing must fail at some step, and no canonical text may be produced. A decoder that cannot even decode the text (for example one that refuses lone surrogates) satisfies the case."
+  "reject_description": "Each entry must be rejected: decoding `input` (JSON text) or building `construct` (the non-finite double named NaN, Infinity or -Infinity) and then canonicalizing must fail at some step, and no canonical text may be produced. A decoder that cannot even decode the text (for example one that refuses lone surrogates) satisfies the case.",
+  "sanitize": [
+    {
+      "name": "sanitized_key_collision_greatest_original_wins",
+      "input": "{\"\\u0000\":1,\"\\ud800\":2}",
+      "canonical": "{\"�\":2}",
+      "sha256": "3bb25f2cd32da36a40f95e28bb37f3aa9fe93dbe7c7914cbdf55f2775532bc84"
+    },
+    {
+      "name": "sanitized_key_collision_is_independent_of_order",
+      "input": "{\"\\ud800\":2,\"\\u0000\":1}",
+      "canonical": "{\"�\":2}",
+      "sha256": "3bb25f2cd32da36a40f95e28bb37f3aa9fe93dbe7c7914cbdf55f2775532bc84"
+    },
+    {
+      "name": "sanitized_key_collision_between_surrogates",
+      "input": "{\"\\udfff\":1,\"\\ud800\":2,\"\\u0000\":3}",
+      "canonical": "{\"�\":1}",
+      "sha256": "526085d95c318d0bff4ee6370e3ff0157b443771be9718dd99e14026c3bc5148"
+    },
+    {
+      "name": "sanitized_key_collision_with_a_literal_replacement_char",
+      "input": "{\"a\\u0000\":1,\"a�\":2}",
+      "canonical": "{\"a�\":2}",
+      "sha256": "be34250cfa6f915f5115eab41f1725fcd68646d7389902d50da7b37165f0181c"
+    },
+    {
+      "name": "sanitized_key_collision_with_a_literal_replacement_char_reversed",
+      "input": "{\"a�\":2,\"a\\u0000\":1}",
+      "canonical": "{\"a�\":2}",
+      "sha256": "be34250cfa6f915f5115eab41f1725fcd68646d7389902d50da7b37165f0181c"
+    },
+    {
+      "name": "sanitized_key_collision_keeps_only_the_winners_value",
+      "input": "{\"k\\u0000\":{\"x\\u0000\":1},\"k\\ud800\":[2,\"\\ud800\"]}",
+      "canonical": "{\"k�\":[2,\"�\"]}",
+      "sha256": "5260457a010933af286b25c3e69c91f9cf0142515baf13f9673843a991e88d38"
+    },
+    {
+      "name": "paired_surrogates_in_a_key_are_not_a_collision",
+      "input": "{\"\\ud83d\\ude00\":1,\"\\ud83d\":2}",
+      "canonical": "{\"😀\":1,\"�\":2}",
+      "sha256": "fd8b688bfa8b71822975ab3519e20b09e43b67d382a9f32831bfa384df21a82d"
+    }
+  ],
+  "sanitize_description": "Each entry: decode `input` (JSON text) keeping lone surrogates and NUL, apply the sanitization of SPEC 2.8 to every string and object key (a lone surrogate or NUL becomes U+FFFD; of keys that become equal, the entry whose original key is greatest by UTF-16 code units wins, whatever the order of the members in the text), then canonicalize. `canonical` is the exact text and `sha256` its digest. A decoder that cannot keep a lone surrogate must read the input through a code-unit-preserving path (as for schema_cases.json)."
 }

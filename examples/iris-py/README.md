@@ -3,7 +3,7 @@
 This directory is the Python implementation of the language-agnostic iris spec in
 [`../../spec/`](../../spec/). Run every command below from `examples/iris-py/`.
 
-> **Status: beta, v0.1.0.** 936 tests pass, including every conformance vector in `../../spec/conformance/`.
+> **Status: beta, v0.2.0.** 1053 tests pass, including every conformance vector in `../../spec/conformance/`.
 
 What iris is and why it is built this way: [the root README](../../README.md) and
 [DECISIONS.md](../../DECISIONS.md). This implementation uses Pydantic v2 models for
@@ -207,6 +207,7 @@ at this boundary (bounded length, conservative charset, no NUL/control character
 | `IRIS_ARTIFACTS_BUCKET` / `IRIS_ARTIFACT_DIR` | S3 artifact bucket or local disk directory |
 | `IRIS_SCHEDULER_MODE` | `recording` (local) or `eventbridge` (`IRIS_EB_TARGET_ARN`, `IRIS_EB_ROLE_ARN`, `IRIS_EB_SCHEDULE_GROUP`, optional `IRIS_EB_DLQ_ARN`) |
 | `IRIS_APPROVAL_TTL_S`, `IRIS_DEADLINE_MARGIN_MS` | Approval expiry TTL and deadline safety margin |
+| `IRIS_MAX_CLOCK_SKEW_MS` | Largest clock difference between workers and the journal to tolerate (default 2000). The lease outlives `deadline_at` by `IRIS_DEADLINE_MARGIN_MS` + this + 1 s, so it expires after Lambda's hard kill (SPEC §5.11) |
 | `IRIS_COMPACT_ENABLED`, `IRIS_COMPACT_TOKEN_THRESHOLD`, `IRIS_COMPACT_MAX_SUMMARY_CHARS` | Default compaction policy (on by default; threshold is projected tokens, ~chars/4) |
 | `IRIS_PRINCIPAL_MAP` | JSON IAM-caller-ARN glob -> `{"tenant_id", "scopes", "actor_id"}` mapping for proxy identity |
 | `IRIS_TRUST_BODY_PRINCIPAL` | Dev-only: `1` trusts the principal in the body of proxy events (default off) |

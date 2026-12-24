@@ -6,9 +6,10 @@ spec wins and this file is the one to fix.
 
 ## Changing the spec
 
-- The spec is frozen at `v0.1.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
-  vectors) needs a real failure trace, meaning journal records from an actual agent, attached to
-  a new entry in this file. A hypothetical scenario is not enough.
+- The spec is frozen at `v0.2.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
+  vectors) needs a real failure trace (journal records from an actual agent) or a script that
+  reproduces the failure against the reference, attached to a new entry in this file, and a
+  conformance vector that pins the fix. A hypothetical scenario is not enough.
 - The same rule covers each implementation's core state machine (for Python,
   `examples/iris-py/iris/core/`). Adapters, infrastructure, benchmarks and docs may change
   freely, under the implementation's own test gate.
@@ -31,6 +32,79 @@ new rule describes what the Python reference already did; the full Python gate p
   and field pins in `vectors.json`, `journal.json`/`journal.md` (journal contract), more
   `canonical.json` cases and a `reject` list.
 
+### Exception: 0.2.0 safety fixes (approved by the maintainer; traces are reproductions)
+
+An external review found safety gaps. Each was reproduced against the reference with the
+in-memory adapters, and each fix is pinned by a regression test and a conformance vector.
+Behaviour changes on purpose:
+
+- **Parked calls resolve first (§5.4, §5.5).** A step with a `tool.parked` is answered from its
+  park before the live registry or policy, and the tool and arguments must match on both the
+  approved and rejected branches. Before, a policy changed to no approval while parked let a
+  rejected call run.
+- **Failed passes report unconfirmed steps (§1, §5.3).** Every error `execute.result` marks the
+  call's unsafe started steps `step.unconfirmed` (`reason="pass_failed"`) in the same append and
+  lists them in a top-level `unconfirmed` array, kept outside any capped preview. Before, the
+  model saw only `error` and could repeat the call. This removes the "late unconfirmed
+  warning" limit.
+- **Non-dispatch errors are journaled (§5.4).** `unknown_tool`, `tool_unavailable` and
+  `invalid_arguments` answers are written as `step.completed` with `tool` and `args_hash`, so a
+  replay after a crash, delay or deadline cannot dispatch a tool that was unknown the first
+  time. Step numbering is unchanged.
+- **Compaction boundary (§5.8).** An anchor may be appended only when idle or between completed
+  turns; every compactor must check it. Before, an outside compactor could hide an open park,
+  and the decision or wake that followed was silently dropped.
+- **Stale decisions (§5.2).** A redelivered decision recovers a run only while its call has no
+  `execute.result`; otherwise it is `NoOp(stale_approval)`.
+- **`user.message.session_id` (§2.5, §5.8)** must be written; readers fall back to the
+  `session.created` session id, so a record without it reads as inherited on a fork.
+
+Anchors written by 0.1.0 that name an already answered approval can still recover a stale
+decision; 0.1.0 had no production deployments.
+### Exception: 0.2.0 correctness fixes (approved by the maintainer; traces are reproductions)
+
+- **LLM turns count responses (§5.1, §5.3).** `max_llm_turns` counts turns that received an
+  `llm.response`; retries of one turn are bounded by `restart_limit` only.
+- **Lease safety (§3, §5.1, §5.11).** The lease padding is a setting; lease expiry must exceed
+  the worker's kill time plus clock skew, and every model, tool and sandbox call gets
+  `deadline_at` and must finish before it. No lease stops a request already sent, so unsafe tools
+  that need exactly-once effects deduplicate on `correlation_id`.
+- **Forks (§5.8).** Only a new `UserMessage` closes an inherited run; other inputs on a fork are
+  `NoOp` with no writes.
+- **Policies (§2.1).** `required_scope` without `approval="required"` is invalid.
+- **Integrity errors (§5.1).** A replayed append with a different payload raises a
+  non-retryable `journal_integrity` error instead of `SessionBusy`.
+- **Tenants (§5.7).** An approver must belong to the open run's tenant unless the deployment
+  opts in to cross-tenant approval.
+
+## Road to 1.0
+
+The spec is not reopened by review. Between releases a change needs a real trace or a
+reproduction against the reference, and it lands with a conformance vector so it cannot regress.
+Anything else goes to "Deferred" below and does not block a release.
+
+1.0 ships when all of these hold:
+
+1. **Large values leave the record.** `step.completed.result` and `tool.parked.state_blob` spill
+   to the `ArtifactStore` above a size limit. This changes the record shape, so it must land
+   before 1.0.
+2. **Every deferred item is decided**, where "not in 1.0" is a decision.
+3. **A second implementation** in another language passes every suite in `spec/conformance/`.
+4. **Real traffic.** A few weeks of real agent traffic produce no new P0.
+
+After 1.0, changes follow §6: additive ones in 1.x, breaking ones in a new major version.
+
+### Deferred
+
+- **Token streaming.** This version streams nothing during a model call (§5.12).
+- **Closing superseded runs.** A run replaced by a new message gets no terminal record.
+- **Merging consecutive user messages** in projection rather than in the model client (§5.9).
+- **Integer range.** Canonical JSON keeps integers exact at any size; capping at 64 bits is open.
+- **Integrity-error wakes.** The Lambda reference neither redelivers nor dead-letters a wake that
+  hits `journal_integrity`; it only logs it. Dead-lettering it would keep the wake for redrive.
+- **Fork vs. cancel.** A fork writes explicit `execute.result` records for unanswered calls,
+  while cancel and supersede synthesize them in projection. Both are deterministic and
+  wire-valid; this stays unless a trace shows a problem.
 ## Core design
 
 - **No workflow engine.** iris keeps its own append-only journal in the host's database. A
@@ -120,11 +194,6 @@ new rule describes what the Python reference already did; the full Python gate p
 
 Accepted on purpose; each is fixed only if a real trace shows it.
 
-- **Late unconfirmed warning.** If an execute pass ends with an error (a failed script, or
-  `max_tool_calls_per_turn`) while an unsafe step has `step.started` and no result, the model is
-  told only `error`; the step is marked `step.unconfirmed` when the run ends, and never if a
-  compaction lands in between. Candidate fix: write no `execute.result` while an unsafe step of
-  that pass is started with no result.
 - **Compaction inside `drive()` holds the lease** while the summarizer runs, so with a model
   summarizer the session is busy for that call. External compactors summarize off-lease (§5.8).
 - **Hot sessions.** One writer per session and no queue: a session does at most one turn at a

@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from iris.core.canonical import args_hash, canonical_json, sha256_hex
+from iris.core.canonical import args_hash, canonical_json, sanitize_json, sha256_hex
 from iris.core.types import (
     ArtifactRef,
     ChatMessage,
@@ -39,6 +39,8 @@ VECTORS = _load_list("vectors")
 VECTOR_IDS = [str(vector["name"]) for vector in VECTORS]
 REJECTS = _load_list("reject")
 REJECT_IDS = [str(entry["name"]) for entry in REJECTS]
+SANITIZES = _load_list("sanitize")
+SANITIZE_IDS = [str(entry["name"]) for entry in SANITIZES]
 NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
 
 
@@ -71,6 +73,25 @@ def test_reject_vectors_are_rejected(entry: dict[str, object]) -> None:
         value = json.loads(str(entry["input"]))
     with pytest.raises(ValueError, match=r"canonicalizable|surrogates"):
         canonical_json(value)
+
+
+@pytest.mark.parametrize("entry", SANITIZES, ids=SANITIZE_IDS)
+def test_sanitize_vectors(entry: dict[str, object]) -> None:
+    value = sanitize_json(json.loads(str(entry["input"])))
+    canonical = canonical_json(value)
+    assert canonical == entry["canonical"]
+    assert hashlib.sha256(canonical.encode("utf-8")).hexdigest() == entry["sha256"]
+
+
+def test_sanitized_key_collision_does_not_depend_on_member_order() -> None:
+    keys = ["\x00", "\ud800", "\udfff", "\ufffd", "a"]
+    for rotation in range(len(keys)):
+        order = keys[rotation:] + keys[:rotation]
+        mapping = {key: index for index, key in enumerate(order)}
+        assert sanitize_json(mapping) == {"\ufffd": mapping["\ufffd"], "a": mapping["a"]}
+    for low, high in (("\x00", "\ud800"), ("\ud800", "\udfff")):
+        assert sanitize_json({low: "low", high: "high"}) == {"\ufffd": "high"}
+        assert sanitize_json({high: "high", low: "low"}) == {"\ufffd": "high"}
 
 
 def test_integers_are_exact_at_any_magnitude() -> None:

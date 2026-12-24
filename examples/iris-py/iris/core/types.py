@@ -249,12 +249,23 @@ class ToolPolicy(IrisModel):
         `step.completed`, replay never re-runs it; an enriched `Unconfirmed` result is
         fed back to the model instead.
     `approval`: "none" (default) or "required" (human approval must be recorded before
-    dispatch). `required_scope`: optional scope the approver's Principal must carry.
+    dispatch). `required_scope`: optional scope the approver's Principal must carry; it is
+    invalid with `approval="none"`, because nothing would ever check it.
+
+    SPEC §2.1.
     """
 
     replay: Literal["safe", "unsafe"] = "unsafe"
     approval: Literal["none", "required"] = "none"
     required_scope: SafeStr | None = None
+
+    @model_validator(mode="after")
+    def _scope_needs_approval(self) -> Self:
+        """A scope on a tool that never asks for approval would silently check nothing."""
+        if self.approval == "none" and self.required_scope is not None:
+            msg = "required_scope needs approval='required'"
+            raise ValueError(msg)
+        return self
 
 
 class ToolSpec(IrisModel):
@@ -741,13 +752,22 @@ class StepStarted(JournalRecordBase):
 
 
 class StepCompleted(Sanitizing, JournalRecordBase):
-    """Tool call finished. `result` is the JSON value, or `artifact` replaces it on spill."""
+    """Tool call finished. `result` is the JSON value, or `artifact` replaces it on spill.
+
+    `tool` is set only when the call was answered with an error without being
+    dispatched (no `step.started`); `args_hash` is then the call's hash, or null
+    when its arguments were not a JSON value.
+
+    SPEC §2.5, §5.4.
+    """
 
     type: Literal["step.completed"] = "step.completed"
     step_key: SafeStr
     result: Any = None
     artifact: ArtifactRef | None = None
     pass_id: SafeStr | None = None
+    tool: SafeStr | None = None
+    args_hash: SafeStr | None = None
 
 
 class StepPending(Sanitizing, JournalRecordBase):
@@ -1110,6 +1130,8 @@ class SandboxContext(IrisModel):
     session_id: SafeStr
     host_functions: tuple[str, ...] = DEFAULT_HOST_FUNCTIONS
     limits: ExecLimits = ExecLimits()
+    deadline_at: SafeStr | None = None
+    """Invocation deadline as a timestamp; a pass MUST NOT run past it (SPEC §3.3)."""
 
 
 class PendingHostCall(IrisModel):

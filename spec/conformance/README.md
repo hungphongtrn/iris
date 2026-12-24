@@ -7,7 +7,7 @@ SPEC.md disagree, SPEC.md wins and this file has a bug.
 
 | File | What it checks | Section |
 |---|---|---|
-| `canonical.json` | Canonical JSON and SHA-256 (SPEC §4) | 2 |
+| `canonical.json` | Canonical JSON and SHA-256, sanitization (SPEC §4, §2.8) | 2 |
 | `schema_cases.json` | Safe-string and identifier rules of the wire models (SPEC §2.8) | 3 |
 | `vectors.json` | `drive()` behaviour against scripted fakes (SPEC §5) | 4 to 9 |
 | `journal.json` | `Journal` backend contract (SPEC §3.1, §5.13) | 12 |
@@ -24,7 +24,9 @@ SPEC.md disagree, SPEC.md wins and this file has a bug.
 - Entry names are unique within a file and are the identifiers to report.
 - Not checkable with JSON data, so not covered here: wake scheduling and delivery retries by the
   host (SPEC §3.6), the `Summarizer` and `ModelClient` wire contracts, a compactor running outside
-  `drive()` (SPEC §5.8), and database-specific behaviour.
+  `drive()` (SPEC §5.8), `ToolPolicy` validation at registration (SPEC §2.1), the lease padding and
+  the propagation of `deadline_at` to models, tools and sandboxes (SPEC §5.11), and
+  database-specific behaviour.
 
 ## 2. `canonical.json`
 
@@ -45,6 +47,13 @@ with a decoder that keeps them (or take the numbers from `input` entries only). 
 build that non-finite double directly). The entry passes when decoding and canonicalizing fails at
 some step and no canonical text is produced. A decoder that cannot decode the text at all (for
 example one that refuses a lone surrogate or a double overflow) satisfies the entry.
+
+`sanitize[]` entries each give `name`, `input` (JSON text), `canonical` and `sha256`. Decode `input`
+so that NUL and lone surrogates survive (the same care as in section 3), apply the sanitization of
+SPEC §2.8 to every string and object key, then canonicalize: U+0000 and each lone surrogate become
+U+FFFD, and when keys of one object become equal the entry whose original key sorts greatest by
+UTF-16 code units wins, whatever the order of the members in `input`. The entry passes when the
+canonical text equals `canonical` and its SHA-256 equals `sha256`.
 
 ## 3. `schema_cases.json`
 
@@ -119,8 +128,9 @@ counters.
 - **Deployment values.** `system_prompt = "You are an iris test agent. Use execute to call tools."`,
   `agent_id = "test-agent"`, model name `mock/model`, `message_id_horizon` 256, request audit off.
 - **Principals.** User messages and cancels come from `{tenant_id: "tenant-1", actor_id: "user-1",
-  scopes: ["sap:approve"]}`. The approver of an `approval.decision` is `tenant-1` / `user-1` with
-  `scopes = approver_scopes` of the input (default `["sap:approve"]`).
+  scopes: ["sap:approve"]}`. The approver of an `approval.decision` is `user-1` of tenant
+  `approver_tenant` of the input (default `tenant-1`) with `scopes = approver_scopes` of the input
+  (default `["sap:approve"]`).
 - **Journal.** Any implementation of the Journal contract, using the fake clock for lease expiry.
   A port's runner may run each vector against several backends.
 - **Artifact store.** Content-addressed and in memory; the `artifact_id` of stored bytes is their
@@ -184,8 +194,9 @@ The fake sandbox executes a line-oriented program. It is not a scripting languag
      hand a non-JSON argument to a tool). It must decode to an object. Call
      `bridge.call(fn, object)` and append the returned value to `results`.
    - If the bridge raises the approval-park control signal (`ParkExecutionError`), return
-     `Parked(pending_call, state_blob)` where `state_blob` is `str(index)` as ASCII bytes when
-     the sandbox is the snapshot variant, and none otherwise. Any other bridge exception
+     `Parked(pending_call, state_blob, stdout)` where `state_blob` is `str(index)` as ASCII bytes
+     when the sandbox is the snapshot variant (none otherwise) and `stdout` is `join(stdout, "\n")`,
+     the text printed so far in this pass. Any other bridge exception
      (the abort signal `AbortPassError`) propagates out of `execute` untouched.
 4. After the last line return `Completed(output = results, stdout = join(stdout, "\n"))`.
 
@@ -246,8 +257,10 @@ For each step, in order:
 3. **Deployment and journal changes**, in this order, all before the call: `set_system_prompt`
    (the deployment's configured prompt for sessions created from now on); `add_tools` (register
    each tool as in section 7, replacing a tool of the same name); `remove_tools` (unregister
-   those names); `stop_compacting` (no compaction policy from now on); `crash_after_record`;
-   `replay_append_of`; `tamper_anchor_version`.
+   those names); `stop_compacting` (no compaction policy from now on); `sandbox_result`
+   (from this step on the sandbox returns that result, as for the vector-level key of
+   section 6.2); `crash_after_record`;
+   `replay_append_of`; `conflicting_replay_of`; `tamper_anchor_version`.
 4. **Snapshot** the number of records in `session`'s journal and of its client stream events.
    Assertions on "records of this step" and "stream of this step" cover everything appended after
    this point (so the `tamper_anchor_version` record from step 3 is not in the slice, while the
@@ -278,6 +291,7 @@ returned, the vector fails.
 |---|---|
 | `simulated_crash` | The injected worker death of `crash_at` or `crash_after_record` (section 8.3). |
 | `unsupported_anchor` | The latest compaction anchor's `anchor_version` is missing or not 2 (SPEC §5.8): the drive fails explicitly and appends nothing. |
+| `journal_integrity` | An append was rejected as an idempotency key reused with a different payload (SPEC §5.1 step 4): `drive()` fails with an integrity error and returns no outcome. |
 
 ### 8.1 Step keys: scenario control
 
@@ -294,6 +308,7 @@ returned, the vector fails.
 | `stop_compacting` | `true` | Remove the compaction policy. |
 | `add_tools` | list of tool entries | Register or replace tools before the call (manifest changes; SPEC §5.3 Step A). |
 | `remove_tools` | list of names | Unregister tools before the call. |
+| `sandbox_result` | object | From this step on the sandbox ignores the script and returns this result (section 6.2). It models a sandbox that fails on a later pass, for example after a worker crash. |
 | `save_wake_as` | string | When the call returns `TurnParked`, also store its `wake_id` in `env` under this name (placeholder `$<name>`). |
 
 ### 8.2 Deadline
@@ -317,6 +332,7 @@ memory survives. The lease is released or expired by the time the next step runs
 | `crash_at` | `"after_step.started"` | Crash once the `step.started` record of a tool dispatch is committed and before the handler runs (SPEC §5.4). The point `before_step.completed` (handler returned, completion not yet committed) is also defined by the reference implementation but no vector uses it. |
 | `crash_after_record` | record type, e.g. `"compaction"` | Wrap the session's journal: the first append made after this step starts that contains a record of that type is committed in full, then the call crashes. The wrapper stays installed and never fires again. |
 | `replay_append_of` | record type, e.g. `"step.started"` | Wrap the journal: the first append containing a record of that type is not committed; the journal answers it exactly as if an earlier commit with the same idempotency key already existed (`replayed = true`, nothing written). This models a worker whose lease was fenced (SPEC §5.1, §5.11). Fires once. |
+| `conflicting_replay_of` | record type, e.g. `"step.started"` | Wrap the journal: the first append containing a record of that type is not committed; the journal rejects it as an idempotency key reused with a different payload (`IdempotentReplayError`, SPEC §5.1 step 4). Fires once. Pair it with `expect_raise: "journal_integrity"`. |
 | `tamper_step_key` | `true` | After the call, append to the session (under a fresh lease, with a unique idempotency key) one `step.started` with the same `step_key`, `tool`, `run_id` and `pass_id` as the latest `step.started`, with `attempt` 2 and `args_hash` equal to 64 `f` characters. The next replay must see an identity mismatch. |
 | `tamper_anchor_version` | integer or null | Before the call, append a copy of the latest `compaction` record with `anchor_version` set to the value (`null` removes it) and its `offset` cleared, so it becomes the latest anchor. |
 
@@ -325,7 +341,7 @@ memory survives. The lease is released or expired by the time the next step runs
 | `type` | Other fields | Built input |
 |---|---|---|
 | `user.message` | `text`, optional `message_id`, `attachments` (list of artifact refs) | `UserMessage` from the default principal |
-| `approval.decision` | `call_id`, `approved` (default `true`), `approver_scopes`, optional `reason` | `ApprovalDecision` with the approver of section 5 |
+| `approval.decision` | `call_id`, `approved` (default `true`), `approver_scopes`, `approver_tenant`, optional `reason` | `ApprovalDecision` with the approver of section 5 |
 | `resume.delay` | `wake_id` | `ResumeDelay(wake_id)` |
 | `cancel` | optional `reason` | `Cancel` from the default principal |
 

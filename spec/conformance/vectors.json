@@ -780,6 +780,83 @@
       ]
     },
     {
+      "name": "budget_llm_turns_retries_not_counted",
+      "description": "Retries of one LLM turn (llm.request with no llm.response) do not consume max_llm_turns; only turns that got a response do.",
+      "budget": {
+        "max_llm_turns": 2
+      },
+      "tools": [
+        {
+          "name": "echo",
+          "replay": "safe",
+          "behaviour": {
+            "type": "echo"
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "error",
+          "message": "503",
+          "retryable": true
+        },
+        {
+          "kind": "error",
+          "message": "503",
+          "retryable": true
+        },
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"echo\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "final answer"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "llm.request",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "step.started",
+            "step.completed",
+            "execute.result",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "generation.aborted",
+            "generation.aborted",
+            "tool.started",
+            "tool.completed",
+            "text.delta",
+            "turn.done"
+          ]
+        }
+      ]
+    },
+    {
       "name": "deadline_pause_and_resume",
       "description": "A past deadline pauses before the LLM call; a wake resumes under a new deadline.",
       "deadline_after_s": 0,
@@ -3002,7 +3079,7 @@
     },
     {
       "name": "tool_arguments_that_are_not_json_are_rejected",
-      "description": "A non-finite number in arguments is answered without journaling or dispatch.",
+      "description": "A non-finite number in arguments is answered with invalid_arguments without dispatch and journaled as a step.completed with a null args_hash (SPEC 5.4, calls answered without dispatch).",
       "tools": [
         {
           "name": "side",
@@ -3043,7 +3120,18 @@
           ],
           "expect_tool_calls": {
             "side": 0
-          }
+          },
+          "expect_record_fields": [
+            {
+              "type": "step.completed",
+              "fields": {
+                "step_key": "run-1.t0.c0",
+                "tool": "side",
+                "args_hash": null,
+                "result.code": "invalid_arguments"
+              }
+            }
+          ]
         }
       ]
     },
@@ -3862,7 +3950,7 @@
     },
     {
       "name": "fork_closes_an_inherited_approval_wait",
-      "description": "The fork never runs the parent's pending call.",
+      "description": "The fork owns no wait: a decision for the parent's approval is a NoOp that writes nothing and runs nothing. Only the fork's first user message closes the inherited run.",
       "tools": [
         {
           "name": "gated",
@@ -3887,6 +3975,10 @@
         {
           "kind": "text",
           "content": "parent done"
+        },
+        {
+          "kind": "text",
+          "content": "fork answer"
         }
       ],
       "steps": [
@@ -3914,9 +4006,9 @@
           "expect_tool_calls": {
             "gated": 0
           },
-          "expect_execute_statuses": [
-            "error"
-          ]
+          "expect_execute_statuses": [],
+          "expect_records": [],
+          "expect_stream": []
         },
         {
           "input": {
@@ -3929,6 +4021,33 @@
             "stop_reason": "assistant"
           },
           "session": "conf-session",
+          "expect_tool_calls": {
+            "gated": 1
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "fresh"
+          },
+          "session": "conf-fork",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "approval.superseded",
+            "execute.result",
+            "turn.failed",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_execute_statuses": [
+            "error"
+          ],
           "expect_tool_calls": {
             "gated": 1
           }
@@ -4131,7 +4250,7 @@
     },
     {
       "name": "fork_closes_an_inherited_run_with_a_terminal_record",
-      "description": "A fork of a run with a call in flight is closed by its first input with turn.failed(fork_closed_inherited_run); the dangling execute call is answered and the projection stays wire-valid. The redelivered message_id is a NoOp on the fork.",
+      "description": "A fork of a run with a call in flight writes nothing for a redelivered message_id of that run (NoOp). Its first new user message closes the inherited run with turn.failed(fork_closed_inherited_run); the dangling execute call is answered and the projection stays wire-valid.",
       "tools": [
         {
           "name": "writer",
@@ -4151,6 +4270,10 @@
               "code": "tools.call {\"name\": \"writer\", \"args\": {}}"
             }
           ]
+        },
+        {
+          "kind": "text",
+          "content": "fork answer"
         }
       ],
       "steps": [
@@ -4174,14 +4297,37 @@
             "type": "noop",
             "reason": "duplicate_message"
           },
+          "expect_records": [],
+          "expect_stream": [],
+          "expect_tool_calls": {
+            "writer": 0
+          },
+          "expect_execute_statuses": []
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "next"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
           "expect_records": [
             "step.unconfirmed",
             "execute.result",
-            "turn.failed"
+            "turn.failed",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
           ],
           "expect_stream": [
             "tool.completed",
-            "turn.failed"
+            "turn.failed",
+            "text.delta",
+            "turn.done"
           ],
           "expect_tool_calls": {
             "writer": 0
@@ -4211,6 +4357,14 @@
               "role": "tool",
               "content": "{\"code\":\"forked_in_flight\",\"detail\":\"The parent session had this call in flight when it was forked. It is not run here, and nothing the parent did has been rolled back.\",\"in_flight\":[{\"correlation_id\":\"run-1.t0.c0\",\"reconcile_note\":null,\"status\":\"unconfirmed\",\"step_key\":\"run-1.t0.c0\",\"tool\":\"writer\",\"verify_with\":null}],\"status\":\"superseded\"}",
               "tool_call_id": "tc0000000"
+            },
+            {
+              "role": "user",
+              "content": "next"
+            },
+            {
+              "role": "assistant",
+              "content": "fork answer"
             }
           ]
         }
@@ -4884,6 +5038,92 @@
       ]
     },
     {
+      "name": "approver_of_another_tenant_is_rejected_and_the_park_remains",
+      "description": "An approver whose tenant differs from the run's tenant gets input.rejected (forbidden, tenant_mismatch) even with the required scope: nothing is appended and a later same-tenant decision still resumes.",
+      "tools": [
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true,
+            "approver_tenant": "tenant-2"
+          },
+          "expect_outcome": {
+            "type": "input.rejected",
+            "code": "forbidden",
+            "error": "tenant_mismatch",
+            "session_id": "conf-session"
+          },
+          "expect_records": [],
+          "expect_stream": [],
+          "expect_tool_calls": {
+            "danger": 0
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "approval.decided",
+            "step.started",
+            "step.completed",
+            "execute.result",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "danger": 1
+          }
+        }
+      ]
+    },
+    {
       "name": "approval_expires_exactly_at_its_deadline",
       "description": "An approval park expires when now >= expires_at (SPEC 5.2 lines 504-505, 5.7 lines 806-810). A decision arriving at that instant, even an approval, is recorded as approval.decided(rejected, approver=null, reason=expired); the call resolves as rejected, the tool is never dispatched and the run continues to its final answer.",
       "approval_ttl_s": 60,
@@ -5139,8 +5379,8 @@
       ]
     },
     {
-      "name": "unknown_tool_in_a_tool_call_is_an_error_without_a_step",
-      "description": "A tools.call naming a tool that is not registered is answered with an error JSON and never journaled: no step.started, no step key, no tool.started stream event (SPEC 5.4 lines 705-706). The execute pass itself completes normally.",
+      "name": "unknown_tool_in_a_tool_call_is_an_error_without_a_dispatch",
+      "description": "A tools.call naming a tool that is not registered is answered with an error JSON and journaled as a step.completed that names the tool, with no step.started and no stream event (SPEC 5.4, calls answered without dispatch). The call still consumes its step number. The execute pass itself completes normally.",
       "tools": [
         {
           "name": "echo",
@@ -5181,6 +5421,7 @@
             "llm.request",
             "llm.response",
             "assistant.message",
+            "step.completed",
             "execute.result",
             "llm.request",
             "llm.response",
@@ -5198,6 +5439,16 @@
           "expect_execute_content_fields": [
             {
               "output.0.status": "error"
+            }
+          ],
+          "expect_record_fields": [
+            {
+              "type": "step.completed",
+              "fields": {
+                "step_key": "run-1.t0.c0",
+                "tool": "nope",
+                "result.code": "unknown_tool"
+              }
             }
           ]
         }
@@ -5638,6 +5889,81 @@
       ]
     },
     {
+      "name": "conflicting_idempotent_replay_is_an_integrity_error",
+      "description": "An append answered as a key reused with a different payload is a determinism or journal bug, not a lost lease: drive() fails with journal_integrity instead of returning SessionBusy, and the tool is not dispatched. The same input later succeeds once the journal is sound (a fenced replay with the same payload stays session.busy lease_lost).",
+      "tools": [
+        {
+          "name": "charge",
+          "replay": "unsafe",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "charged": true
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"charge\",\"args\":{}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "conflicting_replay_of": "step.started",
+          "expect_raise": "journal_integrity",
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message"
+          ],
+          "expect_tool_calls": {
+            "charge": 0
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "step.started",
+            "step.completed",
+            "execute.result",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_tool_calls": {
+            "charge": 1
+          }
+        }
+      ]
+    },
+    {
       "name": "early_delay_wake_reparks_without_appending",
       "description": "A delay wake arriving earlier than wake_at minus 2 seconds re-reports the same park and appends nothing; from exactly wake_at minus 2 seconds on it is consumed and the run resumes (SPEC 5.2 lines 481-483, 5.7 lines 800-802).",
       "tools": [
@@ -5953,6 +6279,1694 @@
               "code": "invalid_output",
               "stdout": "partial"
             }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "rejected_park_is_not_overridden_by_a_policy_change",
+      "description": "A rejected approval stays rejected when the tool's policy no longer requires approval by the time the call resumes: the parked record is resolved before the live policy, so nothing is dispatched (SPEC 5.4 rule 5).",
+      "tools": [
+        {
+          "name": "danger",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"danger\",\"args\":{\"amount\":1}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          }
+        },
+        {
+          "add_tools": [
+            {
+              "name": "danger",
+              "behaviour": {
+                "type": "constant",
+                "value": 1
+              }
+            }
+          ],
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": false
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_no_records": [
+            "step.started",
+            "step.completed"
+          ],
+          "expect_tool_calls": {
+            "danger": 0
+          },
+          "expect_execute_content_fields": [
+            {
+              "output.0.status": "rejected",
+              "output.0.call_id": "call-1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "rejected_park_survives_tool_removal",
+      "description": "The recorded rejection is returned even when the tool has been removed since the park; the live registry is not consulted (SPEC 5.4 rule 5).",
+      "tools": [
+        {
+          "name": "danger",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"danger\",\"args\":{\"amount\":1}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          }
+        },
+        {
+          "remove_tools": [
+            "danger"
+          ],
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": false
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_no_records": [
+            "step.started",
+            "step.completed"
+          ],
+          "expect_tool_calls": {
+            "danger": 0
+          },
+          "expect_execute_content_fields": [
+            {
+              "output.0.status": "rejected",
+              "output.0.call_id": "call-1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "approved_park_of_a_removed_tool_answers_unknown_tool_without_dispatch",
+      "description": "An approved call whose tool was removed after the park is answered with unknown_tool, journaled as a step.completed that names the tool and has no step.started, and nothing is dispatched (SPEC 5.4 rule 5).",
+      "tools": [
+        {
+          "name": "danger",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"danger\",\"args\":{\"amount\":1}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          }
+        },
+        {
+          "remove_tools": [
+            "danger"
+          ],
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_no_records": [
+            "step.started"
+          ],
+          "expect_records_contain": [
+            "step.completed"
+          ],
+          "expect_step_keys": [],
+          "expect_tool_calls": {
+            "danger": 0
+          },
+          "expect_execute_content_fields": [
+            {
+              "output.0.code": "unknown_tool",
+              "output.0.tool": "danger"
+            }
+          ],
+          "expect_record_fields": [
+            {
+              "type": "step.completed",
+              "fields": {
+                "step_key": "run-1.t0.c0",
+                "tool": "danger",
+                "args_hash": "2ab12d86a03e356cb56241dc7ea99f692803c1d528df9a4b859c1d9fa2033f07",
+                "result.code": "unknown_tool"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "unknown_tool_answer_is_journaled_and_replayed_after_registration",
+      "description": "A call to an unregistered tool is answered with unknown_tool and journaled as step.completed(tool, args_hash) with no step.started and no stream event. When the run resumes after an approval and the tool has been registered meanwhile, the replay returns the recorded error and does not dispatch it (SPEC 5.4, calls answered without dispatch). The call keeps its step number: the approved call is c1.",
+      "tools": [
+        {
+          "name": "danger",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"late\",\"args\":{}}\ntools.call {\"name\":\"danger\",\"args\":{\"amount\":1}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          },
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "step.completed",
+            "tool.parked",
+            "turn.parked"
+          ],
+          "expect_stream": [
+            "tool.parked",
+            "approval.requested",
+            "turn.parked"
+          ],
+          "expect_record_fields": [
+            {
+              "type": "step.completed",
+              "fields": {
+                "step_key": "run-1.t0.c0",
+                "tool": "late",
+                "args_hash": "f826a1fe0fc7e25afeffb45dbb3fa6e173088061d7543893051a5adb07eb1785",
+                "result.code": "unknown_tool",
+                "result.tool": "late"
+              }
+            }
+          ]
+        },
+        {
+          "add_tools": [
+            {
+              "name": "late",
+              "behaviour": {
+                "type": "constant",
+                "value": "side effect"
+              }
+            }
+          ],
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_step_keys": [
+            "run-1.t0.c1"
+          ],
+          "expect_tool_calls": {
+            "late": 0,
+            "danger": 1
+          },
+          "expect_execute_content_fields": [
+            {
+              "output.0.code": "unknown_tool",
+              "output.0.tool": "late",
+              "output.1": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "failed_pass_marks_the_in_flight_unsafe_step_unconfirmed_with_its_result",
+      "description": "The worker dies after step.started of an unsafe tool; the redelivered message re-runs the pass and the sandbox fails before reaching that step. The step is marked step.unconfirmed in the same append as the error execute.result, which lists it at the top level, so the model is told before it can act again (SPEC 1, 5.3 Step C).",
+      "tools": [
+        {
+          "name": "sap_post_invoice",
+          "replay": "unsafe",
+          "verify_with": "sap_get_invoice",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "document": "51"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"sap_post_invoice\",\"args\":{\"invoice\":\"INV-1\"}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "post INV-1",
+            "message_id": "m1"
+          },
+          "crash_at": "after_step.started",
+          "expect_raise": "simulated_crash",
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "step.started"
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "post INV-1",
+            "message_id": "m1"
+          },
+          "sandbox_result": {
+            "type": "failed",
+            "error": "interpreter out of memory",
+            "stdout": ""
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "step.unconfirmed",
+            "execute.result",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "tool.completed",
+            "text.delta",
+            "turn.done"
+          ],
+          "expect_execute_statuses": [
+            "error"
+          ],
+          "expect_execute_contents": [
+            "{\"error\":\"interpreter out of memory\",\"status\":\"error\",\"stdout\":\"\",\"unconfirmed\":[{\"correlation_id\":\"run-1.t0.c0\",\"reconcile_note\":null,\"status\":\"unconfirmed\",\"verify_with\":\"sap_get_invoice\"}]}"
+          ],
+          "expect_tool_calls": {
+            "sap_post_invoice": 0
+          },
+          "expect_record_fields": [
+            {
+              "type": "step.unconfirmed",
+              "fields": {
+                "step_key": "run-1.t0.c0",
+                "tool": "sap_post_invoice",
+                "reason": "pass_failed",
+                "pass_id": "tc0000000"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "failed_pass_keeps_unconfirmed_at_the_top_level_of_a_capped_result",
+      "description": "As the previous vector, with output larger than max_output_bytes: the spilled content keeps the unconfirmed array at its top level, outside the 1024-character preview, so the large stdout cannot hide it (SPEC 5.3 Step C).",
+      "budget": {
+        "max_output_bytes": 1200
+      },
+      "tools": [
+        {
+          "name": "sap_post_invoice",
+          "replay": "unsafe",
+          "verify_with": "sap_get_invoice",
+          "behaviour": {
+            "type": "constant",
+            "value": {
+              "document": "51"
+            }
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"sap_post_invoice\",\"args\":{\"invoice\":\"INV-1\"}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "post INV-1",
+            "message_id": "m1"
+          },
+          "crash_at": "after_step.started",
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "post INV-1",
+            "message_id": "m1"
+          },
+          "sandbox_result": {
+            "type": "failed",
+            "error": "interpreter out of memory",
+            "stdout": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "step.unconfirmed",
+            "execute.result",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_execute_statuses": [
+            "error"
+          ],
+          "expect_artifact_spill": true,
+          "expect_execute_content_fields": [
+            {
+              "truncated": true,
+              "unconfirmed.0.correlation_id": "run-1.t0.c0",
+              "unconfirmed.0.verify_with": "sap_get_invoice",
+              "unconfirmed.0.status": "unconfirmed"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "stale_decision_after_its_call_was_answered_is_a_noop",
+      "description": "call-1 is approved and its execute call is answered; the worker dies before the next model call. A redelivery of the same decision is stale: it does not re-enter the run (SPEC 5.2, redelivered decision). Only the redelivered message resumes the run, and the approved step is not dispatched twice.",
+      "tools": [
+        {
+          "name": "gated",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        },
+        {
+          "name": "read",
+          "replay": "safe",
+          "behaviour": {
+            "type": "constant",
+            "value": 2
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"gated\",\"args\":{\"a\":1}}"
+            }
+          ]
+        },
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c2",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "crash_after_record": "execute.result",
+          "expect_raise": "simulated_crash",
+          "expect_records": [
+            "approval.decided",
+            "step.started",
+            "step.completed",
+            "execute.result"
+          ]
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "stale_approval",
+            "park_reason": null
+          },
+          "expect_records": [],
+          "expect_tool_calls": {
+            "gated": 1,
+            "read": 0
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "gated": 1,
+            "read": 1
+          },
+          "expect_step_keys": [
+            "run-1.t0.c0",
+            "run-1.t1.c0"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "stale_decision_after_a_compaction_anchor_is_a_noop",
+      "description": "As the previous vector, with the call-1 park behind a compaction anchor: call-1 completed in turn 0, an anchor was written before turn 1 and the worker died right after it. The redelivered decision is a NoOp and does not re-enter turn 0: the anchor does not name call-1 as open because its execute call is answered (SPEC 5.2, 5.8).",
+      "compaction_threshold": 1,
+      "tools": [
+        {
+          "name": "gated",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        },
+        {
+          "name": "read",
+          "replay": "safe",
+          "behaviour": {
+            "type": "constant",
+            "value": 2
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"gated\",\"args\":{\"a\":1}}"
+            }
+          ]
+        },
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c2",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "crash_after_record": "compaction",
+          "expect_raise": "simulated_crash",
+          "expect_records": [
+            "approval.decided",
+            "step.started",
+            "step.completed",
+            "execute.result",
+            "compaction"
+          ],
+          "expect_record_fields": [
+            {
+              "type": "compaction",
+              "index": -1,
+              "fields": {
+                "open_run_approval_call_id": null
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "stale_approval",
+            "park_reason": null
+          },
+          "expect_records": [],
+          "expect_tool_calls": {
+            "gated": 1,
+            "read": 0
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go",
+            "message_id": "m1"
+          },
+          "stop_compacting": true,
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "gated": 1,
+            "read": 1
+          },
+          "expect_step_keys": [
+            "run-1.t0.c0",
+            "run-1.t1.c0"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "user_message_records_the_session_it_started_in",
+      "description": "Every user.message the core writes carries the id of the session it was accepted in; a fork's later messages carry the fork's id while the inherited one keeps the parent's (SPEC 2.5, 5.8).",
+      "model": [
+        {
+          "kind": "text",
+          "content": "one"
+        },
+        {
+          "kind": "text",
+          "content": "two"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "first"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          }
+        },
+        {
+          "fork_to": "fork-1",
+          "input": {
+            "type": "user.message",
+            "text": "second"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_record_fields": [
+            {
+              "type": "user.message",
+              "index": 0,
+              "fields": {
+                "session_id": "conf-session"
+              }
+            },
+            {
+              "type": "user.message",
+              "index": 1,
+              "fields": {
+                "session_id": "fork-1"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "empty_user_message_projects_the_placeholder",
+      "description": "A user.message with empty text is accepted and projected as a user message whose content is the literal (empty message); the request hash is taken over that text (SPEC 5.9 rule 3, 5.3 Step B).",
+      "model": [
+        {
+          "kind": "text",
+          "content": "ok"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": ""
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "(empty message)"
+            },
+            {
+              "role": "assistant",
+              "content": "ok"
+            }
+          ],
+          "expect_record_fields": [
+            {
+              "type": "user.message",
+              "index": 0,
+              "fields": {
+                "text": ""
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": 0,
+              "fields": {
+                "message_count": 2,
+                "messages_sha256": "17bbc8b6c59ff50f6d20ad473ed23cd228fcb7c351e003a86458d84c82a58707"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "empty_system_prompt_projects_the_placeholder",
+      "description": "A session whose frozen system prompt is empty sends the literal (empty) as the system message content; the stored prompt stays empty (SPEC 5.9 rule 1, 5.9 placeholders).",
+      "model": [
+        {
+          "kind": "text",
+          "content": "ok"
+        }
+      ],
+      "steps": [
+        {
+          "set_system_prompt": "",
+          "input": {
+            "type": "user.message",
+            "text": "hi"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "(empty)",
+          "expect_record_fields": [
+            {
+              "type": "session.created",
+              "index": 0,
+              "fields": {
+                "system_prompt": ""
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": 0,
+              "fields": {
+                "message_count": 2,
+                "messages_sha256": "a0cf660d44b3b04fce594fe3f4d5a16e1a200353fe72473a9621e09ec1d35ad2"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "attachments_are_journaled_but_never_projected",
+      "description": "user.message.attachments (ArtifactRef elements) are stored on the record and never reach the model: the projected user message holds the text only (SPEC 2.5, 5.9 rule 3).",
+      "model": [
+        {
+          "kind": "text",
+          "content": "ok"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "see file",
+            "attachments": [
+              {
+                "artifact_id": "a1",
+                "mime_type": "text/plain",
+                "size_bytes": 3,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ]
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "see file"
+            },
+            {
+              "role": "assistant",
+              "content": "ok"
+            }
+          ],
+          "expect_record_fields": [
+            {
+              "type": "user.message",
+              "index": 0,
+              "fields": {
+                "attachments.0.artifact_id": "a1",
+                "attachments.0.size_bytes": 3,
+                "attachments.0.sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": 0,
+              "fields": {
+                "message_count": 2,
+                "messages_sha256": "e446e9f57e687447f74b13cb38f69c35da8ec568279b46efb93931f9cd232f67"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "consecutive_user_messages_are_projected_unmerged",
+      "description": "A run that died before its first reply and a new message leave two user.message records in a row. The projection keeps them as two consecutive user messages, and message_count and messages_sha256 are computed over that unmerged list (SPEC 5.9 rule 5, 3.4).",
+      "model": [
+        {
+          "kind": "text",
+          "content": "ok"
+        },
+        {
+          "kind": "text",
+          "content": "ok"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "crash_after_record": "llm.request",
+          "expect_raise": "simulated_crash",
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request"
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "one"
+            },
+            {
+              "role": "user",
+              "content": "two"
+            },
+            {
+              "role": "assistant",
+              "content": "ok"
+            }
+          ],
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": 1,
+              "fields": {
+                "message_count": 3,
+                "messages_sha256": "d7380a30cd993c3764db31a324dd6ae1a61eed4fd8c6a48aa70a7a5c2d130a53"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "interrupted_call_is_closed_before_a_superseding_user_message",
+      "description": "A run dies right after its assistant.message with an unanswered execute call. When a new user.message supersedes it, the synthesized tool result {\"status\":\"interrupted\"} follows the assistant message and precedes the new user message (SPEC 5.9 rule 4).",
+      "tools": [
+        {
+          "name": "read",
+          "replay": "safe",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "fresh"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "crash_after_record": "assistant.message",
+          "expect_raise": "simulated_crash",
+          "expect_tool_calls": {
+            "read": 0
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "again"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "read": 0
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "go"
+            },
+            {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "tc0000000",
+                  "type": "function",
+                  "function": {
+                    "name": "execute",
+                    "arguments": "{\"code\": \"tools.call {\\\"name\\\":\\\"read\\\",\\\"args\\\":{}}\"}"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "content": "{\"status\":\"interrupted\"}",
+              "tool_call_id": "tc0000000"
+            },
+            {
+              "role": "user",
+              "content": "again"
+            },
+            {
+              "role": "assistant",
+              "content": "fresh"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "interrupted_call_is_closed_before_the_message_after_a_cancel",
+      "description": "As the previous vector, but the run is cancelled first: the cancelled run's dangling execute call is closed with {\"status\":\"interrupted\"} directly after its assistant message, before the next user message (SPEC 5.9 rule 4, 5.2 Cancel).",
+      "tools": [
+        {
+          "name": "read",
+          "replay": "safe",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "fresh"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "crash_after_record": "assistant.message",
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "cancel"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "cancelled"
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "go"
+            },
+            {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "tc0000000",
+                  "type": "function",
+                  "function": {
+                    "name": "execute",
+                    "arguments": "{\"code\": \"tools.call {\\\"name\\\":\\\"read\\\",\\\"args\\\":{}}\"}"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "content": "{\"status\":\"interrupted\"}",
+              "tool_call_id": "tc0000000"
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "again"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "read": 0
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "go"
+            },
+            {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "tc0000000",
+                  "type": "function",
+                  "function": {
+                    "name": "execute",
+                    "arguments": "{\"code\": \"tools.call {\\\"name\\\":\\\"read\\\",\\\"args\\\":{}}\"}"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "content": "{\"status\":\"interrupted\"}",
+              "tool_call_id": "tc0000000"
+            },
+            {
+              "role": "user",
+              "content": "again"
+            },
+            {
+              "role": "assistant",
+              "content": "fresh"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "superseded_approval_is_closed_before_the_superseding_user_message",
+      "description": "A parked approval is abandoned by a new user.message: the call gets {\"status\":\"superseded\"} directly after its assistant message, before the new user message (SPEC 5.9 rule 4, 5.2).",
+      "tools": [
+        {
+          "name": "danger",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"danger\",\"args\":{}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "fresh"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "again"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "danger": 0
+          },
+          "expect_projection": [
+            {
+              "role": "user",
+              "content": "go"
+            },
+            {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "tc0000000",
+                  "type": "function",
+                  "function": {
+                    "name": "execute",
+                    "arguments": "{\"code\": \"tools.call {\\\"name\\\":\\\"danger\\\",\\\"args\\\":{}}\"}"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "content": "{\"status\":\"superseded\"}",
+              "tool_call_id": "tc0000000"
+            },
+            {
+              "role": "user",
+              "content": "again"
+            },
+            {
+              "role": "assistant",
+              "content": "fresh"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "negative_model_cost_is_stored_as_zero_and_never_offsets_spend",
+      "description": "A negative reported cost is clamped when the response is ingested: llm.response.cost_usd is 0, so it cannot offset real spend. Spend 0.9, then -5 (stored 0), then 0.2 reaches the 1.0 cap, and the run stops before another model call (SPEC 5.1 step 3, 5.3 B.4, 4).",
+      "budget": {
+        "max_cost_usd": 1.0
+      },
+      "tools": [
+        {
+          "name": "read",
+          "replay": "safe",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ],
+          "cost": 0.9
+        },
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c2",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ],
+          "cost": -5
+        },
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c3",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ],
+          "cost": 0.2
+        },
+        {
+          "kind": "text",
+          "content": "never"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "budget_exhausted"
+          },
+          "expect_record_fields": [
+            {
+              "type": "llm.response",
+              "index": 0,
+              "fields": {
+                "cost_usd": 0.9
+              }
+            },
+            {
+              "type": "llm.response",
+              "index": 1,
+              "fields": {
+                "cost_usd": 0
+              }
+            },
+            {
+              "type": "llm.response",
+              "index": 2,
+              "fields": {
+                "cost_usd": 0.2
+              }
+            }
+          ],
+          "expect_tool_calls": {
+            "read": 3
+          }
+        }
+      ]
+    },
+    {
+      "name": "each_generation_streams_at_most_one_text_delta_with_its_response",
+      "description": "No tokens are streamed: the model call completes first, and a generation with text produces exactly one text.delta, committed in the same append as llm.response and assistant.message. A reply without text (tool calls only, or empty) produces none (SPEC 3.4, 5.3 B.4, 5.12).",
+      "tools": [
+        {
+          "name": "read",
+          "replay": "safe",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\":\"read\",\"args\":{}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "all done"
+        },
+        {
+          "kind": "text",
+          "content": ""
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "session.created",
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "step.started",
+            "step.completed",
+            "execute.result",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "tool.started",
+            "tool.completed",
+            "text.delta",
+            "turn.done"
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "again"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_stream": [
+            "turn.done"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "snapshot_resume_carries_stdout_across_two_parks",
+      "description": "On a snapshot sandbox a second tool.parked of the same execute call carries all stdout printed since the pass began: the earlier park's stdout followed by the output of the resumed pass, joined without a separator. The final execute.result prepends the same way (SPEC 5.2, 5.7). The fake sandbox prints A, B, C on separate lines of one program, so each pass alone holds one letter.",
+      "sandbox": "snapshot",
+      "tools": [
+        {
+          "name": "d1",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        },
+        {
+          "name": "d2",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "stdout A\ntools.call {\"name\":\"d1\",\"args\":{}}\nstdout B\ntools.call {\"name\":\"d2\",\"args\":{}}\nstdout C"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "ok"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          },
+          "expect_record_fields": [
+            {
+              "type": "tool.parked",
+              "index": 0,
+              "fields": {
+                "stdout": "A"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "call-1",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-2"
+          },
+          "expect_record_fields": [
+            {
+              "type": "tool.parked",
+              "index": 1,
+              "fields": {
+                "step_key": "run-1.t0.c1",
+                "stdout": "AB"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "call-2",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "d1": 1,
+            "d2": 1
+          },
+          "expect_execute_contents": [
+            "{\"output\":[1],\"stdout\":\"ABC\"}"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "replayed_resume_reprints_stdout_instead_of_prepending_it",
+      "description": "Without a snapshot the resumed pass replays the script from the first line, so its own stdout already holds everything printed so far and nothing is prepended: the second park and the final result carry the full text exactly once (SPEC 5.2, 5.7).",
+      "tools": [
+        {
+          "name": "d1",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        },
+        {
+          "name": "d2",
+          "approval": "required",
+          "required_scope": "sap:approve",
+          "behaviour": {
+            "type": "constant",
+            "value": 1
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "stdout A\ntools.call {\"name\":\"d1\",\"args\":{}}\nstdout B\ntools.call {\"name\":\"d2\",\"args\":{}}\nstdout C"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "ok"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-1"
+          },
+          "expect_record_fields": [
+            {
+              "type": "tool.parked",
+              "index": 0,
+              "fields": {
+                "stdout": "A"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "call-1",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval",
+            "call_id": "call-2"
+          },
+          "expect_record_fields": [
+            {
+              "type": "tool.parked",
+              "index": 1,
+              "fields": {
+                "step_key": "run-1.t0.c1",
+                "stdout": "A\nB"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "call-2",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "d1": 1,
+            "d2": 1
+          },
+          "expect_execute_contents": [
+            "{\"output\":[1,1],\"stdout\":\"A\\nB\\nC\"}"
           ]
         }
       ]

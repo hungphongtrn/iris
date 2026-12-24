@@ -117,6 +117,30 @@ def _is_unsafe(value: object) -> bool:
     return False
 
 
+def _utf16_order(key: str) -> bytes:
+    """Bytes whose order is the UTF-16 code unit order of `key` (lone surrogates kept)."""
+    return key.encode("utf-16-be", "surrogatepass")
+
+
+def _sanitize_mapping(mapping: dict[Any, Any]) -> dict[str, object]:
+    """Sanitize keys and values; of keys that collide, the greatest original key wins.
+
+    "Greatest" compares UTF-16 code units, so the result never depends on the order
+    the mapping happens to iterate in.
+    """
+    result: dict[str, object] = {}
+    winners: dict[str, bytes] = {}
+    for key, item in mapping.items():
+        original = str(key)
+        clean = sanitize_text(original)
+        order = _utf16_order(original)
+        if clean in winners and order < winners[clean]:
+            continue
+        winners[clean] = order
+        result[clean] = sanitize_json(item)
+    return result
+
+
 def sanitize_json(value: object) -> object:
     """Recursively sanitize strings (and object keys) inside a JSON-like value.
 
@@ -133,8 +157,7 @@ def sanitize_json(value: object) -> object:
     if isinstance(value, BaseModel):
         return sanitize_json(value.model_dump(mode="json"))
     if isinstance(value, dict):
-        mapping = cast("dict[Any, Any]", value)
-        return {sanitize_text(str(key)): sanitize_json(item) for key, item in mapping.items()}
+        return _sanitize_mapping(cast("dict[Any, Any]", value))
     if isinstance(value, (list, tuple)):
         items = cast("list[Any] | tuple[Any, ...]", value)
         return [sanitize_json(item) for item in items]

@@ -53,6 +53,8 @@ class ToolContext:
             external side effects should stamp it (plus run_id if composed) into any
             reference or idempotency field so reconciliation reads can trace the call.
         session_id: Session being driven, when available.
+        deadline_at: The invocation's deadline, when it has one. A handler MUST bound any
+            blocking call by the time left before it (SPEC §3.1).
 
     SPEC §3.5.
     """
@@ -60,6 +62,7 @@ class ToolContext:
     principal: Principal
     correlation_id: str
     session_id: str | None = None
+    deadline_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,6 +344,24 @@ class ModelClient(Protocol):
 
         Raises:
             ModelCallError: On HTTP, transport, parse or aborted-generation failures.
+        """
+
+
+class DeadlineAwareModelClient(Protocol):
+    """A ModelClient that bounds its own wall time by the invocation deadline.
+
+    `drive()` passes `deadline_at` to a client whose `complete` declares that parameter
+    and calls any other client with the request alone.
+
+    SPEC §3.4.
+    """
+
+    def complete(self, request: ChatRequest, deadline_at: datetime | None = None) -> ModelResult:
+        """Send one chat completion request, finishing (or failing) before `deadline_at`.
+
+        Raises:
+            ModelCallError: On failure, including a deadline that has passed or would pass
+                before the request can finish (retryable).
         """
 
 

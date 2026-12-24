@@ -29,7 +29,12 @@ from iris.adapters.memory import (
 from iris.adapters.memory.model import Step
 from iris.adapters.postgres.journal import PgJournal
 from iris.core.canonical import sha256_hex
-from iris.core.errors import ModelCallError, UnsupportedAnchorError
+from iris.core.errors import (
+    IdempotentReplayError,
+    JournalIntegrityError,
+    ModelCallError,
+    UnsupportedAnchorError,
+)
 from iris.core.loop import TokenThresholdPolicy
 from iris.core.projection import project_to_messages, reconstruct_request_messages
 from iris.core.protocols import HostBridge, Journal, ModelResult, ToolContext, ToolHandler
@@ -79,6 +84,7 @@ README_PATH = CONFORMANCE_DIR / "README.md"
 ERROR_CODES: dict[type[BaseException], str] = {
     SimulatedCrashError: "simulated_crash",
     UnsupportedAnchorError: "unsupported_anchor",
+    JournalIntegrityError: "journal_integrity",
 }
 """Portable `expect_raise` codes for the exceptions a drive() step may raise."""
 
@@ -112,9 +118,11 @@ STEP_KEYS = frozenset(
         "stop_compacting",
         "add_tools",
         "remove_tools",
+        "sandbox_result",
         "crash_at",
         "crash_after_record",
         "replay_append_of",
+        "conflicting_replay_of",
         "tamper_step_key",
         "tamper_anchor_version",
         "save_wake_as",
@@ -297,6 +305,26 @@ class _ReplayAnswer(_JournalProxy):
         )
 
 
+class _ConflictingReplay(_JournalProxy):
+    """Once, rejects an append holding `record_type` as a key reused with another payload."""
+
+    @override
+    def append(
+        self,
+        session_id: str,
+        expected_offset: int,
+        lease_token: LeaseToken,
+        idempotency_key: str,
+        records: list[JournalRecord],
+        stream_events: list[ClientStreamEvent] | None = None,
+    ) -> AppendResult:
+        if self._holds(records):
+            raise IdempotentReplayError(session_id, idempotency_key)
+        return self.inner.append(
+            session_id, expected_offset, lease_token, idempotency_key, records, stream_events
+        )
+
+
 def _tool_handler(behaviour: dict[str, Any], artifacts: InMemoryArtifactStore) -> ToolHandler:
     """Build a tool handler from a declarative behaviour."""
     kind = behaviour["type"]
@@ -461,7 +489,7 @@ def _input(payload: dict[str, Any], env: dict[str, str]) -> Input:
         )
     if kind == "approval.decision":
         approver = Principal(
-            tenant_id="tenant-1",
+            tenant_id=resolved.get("approver_tenant", "tenant-1"),
             actor_id="user-1",
             scopes=resolved.get("approver_scopes", ["sap:approve"]),
         )
@@ -573,10 +601,14 @@ def _rewire(harness: Harness, session: str, step: dict[str, Any]) -> None:
         harness.registry.remove_tool(name)
     if step.get("stop_compacting"):
         harness.compaction_policy = None
+    if "sandbox_result" in step:
+        harness.sandbox = _ScriptedSandbox(step["sandbox_result"])
     if "crash_after_record" in step:
         harness.journal = _CrashAfter(harness.journal, step["crash_after_record"])
     if "replay_append_of" in step:
         harness.journal = _ReplayAnswer(harness.journal, step["replay_append_of"])
+    if "conflicting_replay_of" in step:
+        harness.journal = _ConflictingReplay(harness.journal, step["conflicting_replay_of"])
     if "tamper_anchor_version" in step:
         _tamper_anchor(harness, session, step["tamper_anchor_version"])
 
@@ -603,7 +635,7 @@ def _run_step(
     )
     try:
         outcome: Outcome | None = harness.drive(session, input_value, crash_hook=hook)
-    except (SimulatedCrashError, UnsupportedAnchorError) as exc:
+    except (SimulatedCrashError, UnsupportedAnchorError, JournalIntegrityError) as exc:
         if step.get("expect_raise") != ERROR_CODES[type(exc)]:
             raise
         outcome = None

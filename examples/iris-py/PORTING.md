@@ -19,13 +19,13 @@ All paths are under `iris/core/`.
 | §3 traits | `protocols.py` (one `Protocol` per trait) |
 | §4 canonical JSON, hashing | `canonical.py` (`canonical_json`, `sha256_hex`, `args_hash`) |
 | §5.1 entry, lease, rehydration | `loop.py`: `drive`, `_drive_locked`, `_StateTracker` |
-| §5.2 input dispatch | `loop.py`: `_dispatch_input`, `_on_user_message`, `_on_duplicate_message`, `_on_cancel`, `_close_inherited_run` |
+| §5.2 input dispatch | `loop.py`: `_dispatch_input`, `_on_user_message`, `_on_duplicate_message`, `_on_cancel`; `_fork_refusal`, `_close_inherited_run` (§5.8 fork) |
 | §5.3 run loop, steps A/B/C | `loop.py`: `_run_loop`, `_pre_checks`, `_runtime_update`, `_llm_turn`, `_commit_model_result`, `_execute_pass`, `_on_completed`; `manifest.py` |
-| §5.4 `tools.call` step resolution | `bridge.py`: `JournalBridge._tool_call`, `_dispatch`, `_record_result` |
+| §5.4 `tools.call` step resolution | `bridge.py`: `JournalBridge._tool_call`, `_resolve_fresh`, `_resolve_parked`, `_answer_without_dispatch`, `_dispatch`, `_record_result` |
 | §5.5 replay rules | `bridge.py`: `_replay_completed`, `_replay_pending`, `_replay_interrupted`, `_unconfirm`; `loop.py`: `_unconfirm_in_flight` |
 | §5.6 handling `AbortPassError` | `loop.py`: `_handle_abort` |
-| §5.7 parking, approval, wake fencing | `loop.py`: `_park_approval`, `_park_delay`, `_rearm_park`, `_on_approval`, `_on_resume_delay`, `_resume_park`, `_recover_wake`; `bridge.py`: `_approval_gate`, `_record_pending` |
-| §5.8 compaction | `loop.py`: `_maybe_compact`; `projection.py`: `reconstruct_request_messages` |
+| §5.7 parking, approval, wake fencing | `loop.py`: `_park_approval`, `_park_delay`, `_rearm_park`, `_on_approval`, `_approval_forbidden`, `_on_resume_delay`, `_resume_park`, `_recover_wake`; `bridge.py`: `_resolve_parked`, `_record_pending` |
+| §5.8 compaction | `loop.py`: `_maybe_compact`, `compaction_allowed` (the boundary every compactor must check); `projection.py`: `reconstruct_request_messages` |
 | §5.9 projection to wire messages | `projection.py`: `project_to_messages` |
 | §5.10 artifacts, output cap | `loop.py`: `_append_capped`; `bridge.py`: `_read_artifact` |
 | §5.11 lease, CAS | `loop.py`: `drive` (error mapping); `errors.py` |
@@ -67,7 +67,8 @@ type and let the sandbox adapter, not the loop, interpret it:
 
 Whatever you choose, script code must never observe either signal (SPEC §2.7). Real storage errors
 (`ConflictError`, `LeaseError`, `IdempotentReplayError`) are also exceptions in Python, caught once
-in `drive()` and mapped to `SessionBusy`; use a `Result`/typed error from the journal port.
+in `drive()`: the first two map to `SessionBusy`, the third to a raised `JournalIntegrityError`
+(SPEC §5.1 step 4); use a `Result`/typed error from the journal port.
 
 ## 3. `_Drive`: per-call state and lifecycle
 
@@ -84,7 +85,7 @@ journal. It carries:
 | `principals`, `call_seq`, `system_prompt` | Lazily filled caches. `call_seq` is the next tool-call id number. |
 
 Lifecycle: acquire lease → read from latest compaction → build `SessionLog` → build tracker/state →
-`_close_inherited_run` (settle a run whose worker died) → dispatch the input → `_run_loop` → release
+`_fork_refusal` / `_close_inherited_run` (a fork's inherited run, SPEC §5.8) → dispatch the input → `_run_loop` → release
 the lease. Treat the `SessionLog` indexes as an optimization: the only required behaviour is that
 lookups see every record appended during the call, in offset order. The tracker is likewise only a
 fold: re-deriving state from the records each time is correct, just slower.

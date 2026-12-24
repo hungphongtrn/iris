@@ -60,7 +60,9 @@ class FakeSandboxSession:
                 result = _host_call(bridge, line)
             except ParkExecutionError as exc:
                 blob = str(index).encode("ascii") if self._supports_snapshot else None
-                return Parked(pending_call=exc.pending_call, state_blob=blob)
+                return Parked(
+                    pending_call=exc.pending_call, state_blob=blob, stdout="\n".join(stdout)
+                )
             results.append(result)
         return Completed(output=results, stdout="\n".join(stdout))
 

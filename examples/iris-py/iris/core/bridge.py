@@ -113,6 +113,8 @@ class BridgeContext:
     """`tools.call`s a snapshot skips, still counted against the per-pass limit."""
     past_deadline: Callable[[], bool] | None = None
     """Asked before a retry dispatch; a passed deadline pauses the run instead."""
+    deadline_at: datetime | None = None
+    """The invocation deadline, handed to every tool handler in its ToolContext."""
 
 
 def unconfirmed_for(registry: ToolRegistry, step_key: str, tool_name: str) -> Unconfirmed:
@@ -386,17 +388,12 @@ class JournalBridge(HostBridge):
         step_key = f"{self._ctx.run_id}.t{self._ctx.turn}.c{self._n}"
         self._n += 1
         self._visited.add(step_key)
+        records = self._records_for(step_key)
         try:
             tool_args = cast("dict[str, object]", json_value(tool_args))
         except ValueError as exc:
-            return {
-                "status": "error",
-                "code": "invalid_arguments",
-                "tool": tool_name,
-                "detail": str(exc),
-            }
+            return self._invalid_arguments(step_key, tool_name, records, str(exc))
         digest = args_hash(tool_name, tool_args)
-        records = self._records_for(step_key)
         self._verify_started(records, step_key, tool_name, digest)
         completed = [r for r in records if isinstance(r, StepCompleted)]
         if completed:
@@ -418,12 +415,69 @@ class JournalBridge(HostBridge):
     def _verify_started(
         self, records: list[JournalRecord], step_key: str, tool_name: str, digest: str
     ) -> None:
-        """Fail closed when a replayed call no longer matches a journaled attempt."""
+        """Fail closed when a replayed call no longer matches a journaled attempt.
+
+        A `step.completed` that names a tool answers a call that was never dispatched
+        (SPEC §5.4) and is held to the same identity.
+        """
         for record in records:
             if isinstance(record, StepStarted) and (
                 record.tool != tool_name or record.args_hash != digest
             ):
                 self._diverge(step_key, tool_name, "step identity mismatch")
+            if (
+                isinstance(record, StepCompleted)
+                and record.tool is not None
+                and (record.tool != tool_name or record.args_hash != digest)
+            ):
+                self._diverge(step_key, tool_name, "step identity mismatch")
+
+    def _invalid_arguments(
+        self, step_key: str, tool_name: str, records: list[JournalRecord], detail: str
+    ) -> object:
+        """Answer arguments that are not a JSON value, once; a replay gets the same answer.
+
+        SPEC §5.4.
+        """
+        if not records:
+            result: dict[str, object] = {
+                "status": "error",
+                "code": "invalid_arguments",
+                "tool": tool_name,
+                "detail": sanitize_text(detail),
+            }
+            return self._answer_without_dispatch(step_key, tool_name, None, result)
+        recorded = [
+            r
+            for r in records
+            if isinstance(r, StepCompleted) and r.tool == tool_name and r.args_hash is None
+        ]
+        if len(recorded) != len(records):
+            self._diverge(step_key, tool_name, "step identity mismatch")
+        return self._replay_completed(recorded[-1])
+
+    def _answer_without_dispatch(
+        self, step_key: str, tool_name: str, digest: str | None, result: dict[str, object]
+    ) -> object:
+        """Journal an error answered without dispatch, so a replay returns it again.
+
+        The record is a `step.completed` with no `step.started` and no stream event.
+
+        SPEC §5.4.
+        """
+        self._log.append(
+            [
+                StepCompleted(
+                    step_key=step_key,
+                    result=result,
+                    tool=tool_name,
+                    args_hash=digest,
+                    pass_id=self._ctx.pass_id,
+                )
+            ],
+            key=f"step.completed:{step_key}:undispatched",
+        )
+        return result
 
     def _unsafe_retry_interrupted(
         self, tool_name: str, records: list[JournalRecord], pending: StepPending
@@ -490,7 +544,7 @@ class JournalBridge(HostBridge):
         """
         spec = self._registry.get_tool(tool_name)
         policy = spec.policy if spec else ToolPolicy()
-        attempts = sum(isinstance(r, (StepStarted, StepPending)) for r in records)
+        attempts = sum(isinstance(r, StepStarted) for r in records)
         if policy.replay == "safe":
             if attempts >= self._ctx.budget.restart_limit:
                 return self._finish_with_error(step_key, tool_name, "restart_limit_exceeded")
@@ -521,46 +575,78 @@ class JournalBridge(HostBridge):
         digest: str,
         records: list[JournalRecord],
     ) -> object:
-        """Resolve a call with no terminal step record (fresh or approval-parked)."""
+        """Resolve a call with no terminal step record (fresh or approval-parked).
+
+        A step with a `tool.parked` is resolved from that record before the live
+        registry or policy is consulted, so a deploy between park and resume cannot
+        change what the human decided.
+
+        SPEC §5.4.
+        """
+        parked = [r for r in records if isinstance(r, ToolParked)]
+        if parked:
+            return self._resolve_parked(step_key, tool_name, tool_args, digest, parked[-1])
         spec = self._registry.get_tool(tool_name)
         handler = self._registry.get_handler(tool_name)
-        if spec is None:
-            return {"status": "error", "code": "unknown_tool", "tool": tool_name}
-        if handler is None:
-            return {"status": "error", "code": "tool_unavailable", "tool": tool_name}
-        parked = [r for r in records if isinstance(r, ToolParked)]
-        if spec.policy.approval == "required":
-            outcome = self._approval_gate(step_key, tool_name, tool_args, parked)
-            if outcome is not None:
-                return outcome
+        missing = self._missing_tool(step_key, tool_name, digest, spec, handler)
+        if missing is not None:
+            return missing
+        if spec is not None and spec.policy.approval == "required":
+            pending = PendingHostCall(
+                fn="tools.call", args={"name": tool_name, "args": tool_args}, step_key=step_key
+            )
+            raise ParkExecutionError(pending)
         self._start(step_key, tool_name, digest, 1)
         return self._dispatch(step_key, tool_name, tool_args, digest, 1, handler=handler)
 
-    def _approval_gate(
+    def _missing_tool(
+        self,
+        step_key: str,
+        tool_name: str,
+        digest: str,
+        spec: object | None,
+        handler: object | None,
+    ) -> object | None:
+        """The journaled error for an unknown or unavailable tool, or None when it exists."""
+        if spec is None:
+            code = "unknown_tool"
+        elif handler is None:
+            code = "tool_unavailable"
+        else:
+            return None
+        result: dict[str, object] = {"status": "error", "code": code, "tool": tool_name}
+        return self._answer_without_dispatch(step_key, tool_name, digest, result)
+
+    def _resolve_parked(
         self,
         step_key: str,
         tool_name: str,
         tool_args: dict[str, object],
-        parked: list[ToolParked],
-    ) -> object | None:
-        """Park for approval, reject, or return None when the call may dispatch.
+        digest: str,
+        last: ToolParked,
+    ) -> object:
+        """Resolve a parked step from its latest `tool.parked` and decision.
 
-        SPEC §5.7.
+        SPEC §5.4 rule 5, §5.7.
         """
-        pending = PendingHostCall(
-            fn="tools.call", args={"name": tool_name, "args": tool_args}, step_key=step_key
-        )
-        if not parked:
-            raise ParkExecutionError(pending)
-        last = parked[-1]
         decision = self._decision_for(last.call_id)
         if decision is None:
+            pending = PendingHostCall(
+                fn="tools.call", args={"name": tool_name, "args": tool_args}, step_key=step_key
+            )
             raise ParkExecutionError(pending)
+        if last.tool != tool_name or args_hash(last.tool, last.args) != digest:
+            self._diverge(step_key, tool_name, "parked call tool or arguments changed")
         if decision.decision == "rejected":
             return {"status": "rejected", "call_id": last.call_id, "reason": decision.reason}
-        if last.tool != tool_name or last.args != tool_args:
-            self._diverge(step_key, tool_name, "approved call arguments changed")
-        return None
+        handler = self._registry.get_handler(tool_name)
+        missing = self._missing_tool(
+            step_key, tool_name, digest, self._registry.get_tool(tool_name), handler
+        )
+        if missing is not None:
+            return missing
+        self._start(step_key, tool_name, digest, 1)
+        return self._dispatch(step_key, tool_name, tool_args, digest, 1, handler=handler)
 
     def _decision_for(self, call_id: str) -> ApprovalDecided | None:
         """Latest approval decision for a parked call id (indexed lookup)."""
@@ -595,6 +681,7 @@ class JournalBridge(HostBridge):
                     principal=self._ctx.principal,
                     correlation_id=step_key,
                     session_id=self._ctx.session_id,
+                    deadline_at=self._ctx.deadline_at,
                 ),
             )
         except (AbortPassError, ParkExecutionError):

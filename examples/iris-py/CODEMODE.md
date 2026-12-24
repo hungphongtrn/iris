@@ -71,4 +71,6 @@ unavailable, frozen or repeating, so they are useless as identifiers or timestam
 where they vary, replay would diverge. Generate them inside the tool handler. For idempotency keys
 and correlation, the handler gets `ctx.correlation_id` (`ToolContext`): the call's step key, the
 same on every retry of that call. Pass it to the backend and verify with it after an `unconfirmed`
-result.
+result. A call the model issues again after `unconfirmed` is a new call with a new id, so an unsafe
+tool that needs exactly-once effects must deduplicate on the id itself. `ctx.deadline_at` is the
+invocation's deadline when there is one; bound every blocking call by the time left before it.

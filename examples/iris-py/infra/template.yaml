@@ -35,7 +35,9 @@ Parameters:
     Description: >-
       Lambda timeout (seconds); deadline margin is subtracted from this at runtime.
       Capped so that async retries (1 and 2 minutes) outlast a failed attempt's
-      timeout plus session lease (2 x timeout + 5 s) by at least 30 s.
+      timeout plus session lease (2 x timeout + lease padding) by at least 30 s. The
+      padding is IRIS_DEADLINE_MARGIN_MS + IRIS_MAX_CLOCK_SKEW_MS + 1 s (8 s by default),
+      so the lease expires just after the Lambda kill, never before it.
   LambdaReservedConcurrency:
     Type: Number
     Default: 10
@@ -269,7 +271,8 @@ Resources:
       # Wakes are asynchronous invocations: a failed one (busy, transient error,
       # crash or timeout) is retried with backoff, then dead-lettered. The retry
       # delays are fixed by Lambda (about 60 s, then 120 s: 180 s in total), so
-      # LambdaTimeout.MaxValue keeps 2 x timeout + 5 s + 30 s margin within 180 s.
+      # LambdaTimeout.MaxValue keeps 2 x timeout + lease padding (8 s by default)
+      # + 30 s margin within 180 s (2 x 70 + 8 + 30 = 178).
       # MaximumEventAgeInSeconds must cover 3 attempts plus both delays
       # (3 x 70 + 180 = 390 s); the rest is room for throttling backoff.
       EventInvokeConfig:

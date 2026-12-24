@@ -91,7 +91,9 @@ def _decision(
         call_id=call_id,
         approved=approved,
         approver=Principal(
-            tenant_id="t", actor_id="a", scopes=scopes if scopes is not None else ["sap:approve"]
+            tenant_id="tenant-1",
+            actor_id="a",
+            scopes=scopes if scopes is not None else ["sap:approve"],
         ),
     )
 

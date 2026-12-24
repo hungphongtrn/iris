@@ -12,7 +12,9 @@ Wire behavior:
   - streaming SSE is aggregated into a `ChatResponse`, with `ModelTextDelta`
     events (and `ModelGenerationAborted` on mid-stream EOF/errors) returned in
     `ModelResult.events` or `ModelCallError.events`;
-  - HTTP 429/5xx retries use injectable exponential backoff `sleep`.
+  - HTTP 429/5xx retries use injectable exponential backoff `sleep`;
+  - with a `deadline_at`, the whole call (every attempt, every read and every backoff
+    sleep) ends before it: a retry that cannot finish in time is not started.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -235,6 +238,58 @@ def _stream_error_message(error: object) -> str:
     return "OpenRouter stream error"
 
 
+class _Deadline:
+    """Wall-clock deadline of one `complete()` call (none means unbounded)."""
+
+    def __init__(self, at: datetime | None, now: Callable[[], datetime]) -> None:
+        """Remember the deadline and the clock it is measured on."""
+        self._at = at
+        self._now = now
+
+    def remaining_s(self) -> float | None:
+        """Seconds left, or None when there is no deadline."""
+        if self._at is None:
+            return None
+        return (self._at - self._now()).total_seconds()
+
+    def expired(self) -> bool:
+        """True once no time is left."""
+        remaining = self.remaining_s()
+        return remaining is not None and remaining <= 0
+
+    def timeout(self, base: httpx.Timeout) -> httpx.Timeout:
+        """Per-phase HTTP timeouts, none of them longer than the time left."""
+        remaining = self.remaining_s()
+        if remaining is None:
+            return base
+        cap = max(remaining, 0.001)
+
+        def limit(value: float | None) -> float:
+            return cap if value is None else min(value, cap)
+
+        return httpx.Timeout(
+            connect=limit(base.connect),
+            read=limit(base.read),
+            write=limit(base.write),
+            pool=limit(base.pool),
+        )
+
+    def fits(self, delay_s: float) -> bool:
+        """True when a pause of `delay_s` still leaves time to act afterwards."""
+        remaining = self.remaining_s()
+        return remaining is None or delay_s < remaining
+
+
+def _deadline_error(body: dict[str, Any], events: list[ModelEvent] | None = None) -> ModelCallError:
+    """The error for a call that ran out of time before the deadline (retryable)."""
+    return ModelCallError(
+        "OpenRouter call exceeded the invocation deadline",
+        raw_request=body,
+        events=[] if events is None else events,
+        retryable=True,
+    )
+
+
 @dataclass(slots=True)
 class _ToolCallParts:
     """Accumulated streaming tool-call fragments for one choice index."""
@@ -444,6 +499,7 @@ class OpenRouterClient:
         retry_base_delay_s: float = DEFAULT_RETRY_BASE_DELAY_S,
         sleep: Callable[[float], None] | None = None,
         anthropic_cache: bool = False,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         """Create a client over `http`, guarded against accidental real network use."""
         _ensure_safe_transport(http)
@@ -465,6 +521,7 @@ class OpenRouterClient:
         self._retry_base_delay_s = retry_base_delay_s
         self._sleep: Callable[[float], None] = time.sleep if sleep is None else sleep
         self._anthropic_cache = anthropic_cache
+        self._now: Callable[[], datetime] = (lambda: datetime.now(UTC)) if now is None else now
 
     @property
     def endpoint(self) -> str:
@@ -499,34 +556,47 @@ class OpenRouterClient:
             delay = max(delay, header_delay)
         return min(delay, MAX_RETRY_DELAY_S)
 
-    def complete(self, request: ChatRequest) -> ModelResult:
-        """Send one chat completion request and return raw wire data plus events."""
-        body = self._build_body(request)
-        if request.stream:
-            return self._complete_streaming(body)
-        return self._complete_non_streaming(body)
+    def complete(self, request: ChatRequest, deadline_at: datetime | None = None) -> ModelResult:
+        """Send one chat completion request and return raw wire data plus events.
 
-    def _complete_non_streaming(self, body: dict[str, Any]) -> ModelResult:
+        Args:
+            request: Wire-level chat request.
+            deadline_at: Aware instant by which the call (retries and backoff included)
+                must be over; a call that cannot finish raises a retryable ModelCallError.
+        """
+        body = self._build_body(request)
+        deadline = _Deadline(deadline_at, self._now)
+        if request.stream:
+            return self._complete_streaming(body, deadline)
+        return self._complete_non_streaming(body, deadline)
+
+    def _complete_non_streaming(self, body: dict[str, Any], deadline: _Deadline) -> ModelResult:
         """Execute a non-streaming chat completion with 429/5xx retries."""
         payload = _encode_body(body)
         headers = self._headers(stream=False)
         attempts = self._max_retries + 1
         for attempt_index in range(attempts):
+            if deadline.expired():
+                raise _deadline_error(body)
             try:
-                response = self._http.post(self.endpoint, content=payload, headers=headers)
+                response = self._http.post(
+                    self.endpoint,
+                    content=payload,
+                    headers=headers,
+                    timeout=deadline.timeout(self._http.timeout),
+                )
             except httpx.TransportError as exc:
-                if attempt_index < self._max_retries:
-                    self._sleep(self._retry_delay(attempt_index, None))
+                if attempt_index < self._max_retries and self._backoff(
+                    deadline, self._retry_delay(attempt_index, None)
+                ):
                     continue
                 msg = f"OpenRouter transport error: {exc}"
                 raise ModelCallError(msg, raw_request=body, retryable=True) from exc
             status_code = response.status_code
             if _is_retryable_status(status_code):
                 raw_error = _parse_json_bytes(response.content, status_code)
-                if attempt_index < self._max_retries:
-                    self._sleep(
-                        self._retry_delay(attempt_index, response.headers.get("retry-after"))
-                    )
+                delay = self._retry_delay(attempt_index, response.headers.get("retry-after"))
+                if attempt_index < self._max_retries and self._backoff(deadline, delay):
                     continue
                 msg = _http_error_message(status_code, raw_error)
                 raise ModelCallError(
@@ -586,12 +656,21 @@ class OpenRouterClient:
             cost_usd=cost,
         )
 
-    def _complete_streaming(self, body: dict[str, Any]) -> ModelResult:
+    def _backoff(self, deadline: _Deadline, delay_s: float) -> bool:
+        """Sleep before a retry; False (no sleep) when the deadline would pass first."""
+        if not deadline.fits(delay_s):
+            return False
+        self._sleep(delay_s)
+        return True
+
+    def _complete_streaming(self, body: dict[str, Any], deadline: _Deadline) -> ModelResult:
         """Execute a streaming chat completion, aggregating SSE chunks."""
         payload = _encode_body(body)
         headers = self._headers(stream=True)
         attempts = self._max_retries + 1
         for attempt_index in range(attempts):
+            if deadline.expired():
+                raise _deadline_error(body)
             accumulator = _StreamAccumulator()
             retry_status = False
             error_status = False
@@ -600,7 +679,11 @@ class OpenRouterClient:
             status_code = 0
             try:
                 with self._http.stream(
-                    "POST", self.endpoint, content=payload, headers=headers
+                    "POST",
+                    self.endpoint,
+                    content=payload,
+                    headers=headers,
+                    timeout=deadline.timeout(self._http.timeout),
                 ) as response:
                     status_code = response.status_code
                     retry_header = response.headers.get("retry-after")
@@ -612,16 +695,18 @@ class OpenRouterClient:
                         raw_error = _parse_json_bytes(response.read(), status_code)
                         error_status = True
                     else:
-                        self._consume_sse(response, accumulator, body)
+                        self._consume_sse(response, accumulator, body, deadline)
             except httpx.TransportError as exc:
-                if attempt_index < self._max_retries:
-                    self._sleep(self._retry_delay(attempt_index, retry_after))
+                if attempt_index < self._max_retries and self._backoff(
+                    deadline, self._retry_delay(attempt_index, retry_after)
+                ):
                     continue
                 msg = f"OpenRouter transport error: {exc}"
                 raise ModelCallError(msg, raw_request=body, retryable=True) from exc
             if retry_status:
-                if attempt_index < self._max_retries:
-                    self._sleep(self._retry_delay(attempt_index, retry_after))
+                if attempt_index < self._max_retries and self._backoff(
+                    deadline, self._retry_delay(attempt_index, retry_after)
+                ):
                     continue
                 msg = _http_error_message(status_code, raw_error)
                 raise ModelCallError(
@@ -647,6 +732,7 @@ class OpenRouterClient:
         response: httpx.Response,
         accumulator: _StreamAccumulator,
         body: dict[str, Any],
+        deadline: _Deadline,
     ) -> None:
         """Read SSE lines from a response into the accumulator."""
         try:
@@ -654,6 +740,8 @@ class OpenRouterClient:
                 accumulator.process_line(line)
                 if accumulator.saw_done or accumulator.error_message is not None:
                     break
+                if deadline.expired():
+                    raise _deadline_error(body, accumulator.events_for_abort("deadline"))
         except httpx.TransportError as exc:
             raw_partial = accumulator.raw_response()
             msg = f"OpenRouter stream transport error: {exc}"

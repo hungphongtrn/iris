@@ -57,6 +57,7 @@ from iris.core.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from contextlib import AbstractContextManager
     from types import TracebackType
     from typing import Any, Literal, Self
@@ -430,6 +431,27 @@ def _duration_s(limits: ExecLimits) -> float:
     return limits.max_duration_ms / 1000.0
 
 
+def _resolve_deadline(context: SandboxContext, now: Callable[[], datetime]) -> SandboxContext:
+    """Fold `deadline_at` into the wall-time cap, so the rest of the adapter sees only limits.
+
+    The cap becomes the smaller of the configured (or default) duration and the time left
+    before the deadline, at least 1 ms. A helper process then needs no clock of its own.
+
+    SPEC §3.3.
+    """
+    if context.deadline_at is None:
+        return context
+    left_ms = int((datetime.fromisoformat(context.deadline_at) - now()).total_seconds() * 1000)
+    limits = context.limits
+    cap_ms = DEFAULT_MAX_DURATION_MS if limits.max_duration_ms is None else limits.max_duration_ms
+    return context.model_copy(
+        update={
+            "limits": limits.model_copy(update={"max_duration_ms": max(min(cap_ms, left_ms), 1)}),
+            "deadline_at": None,
+        }
+    )
+
+
 class MontySandboxSession:
     """One disposable Monty session opened by MontySandbox.open()."""
 
@@ -547,13 +569,22 @@ class MontySandbox:
 
     supports_snapshot: bool = True
 
-    def __init__(self, *, max_stdout_bytes: int = DEFAULT_MAX_STDOUT_BYTES) -> None:
-        """Create a sandbox factory with a captured-output byte cap."""
+    def __init__(
+        self,
+        *,
+        max_stdout_bytes: int = DEFAULT_MAX_STDOUT_BYTES,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        """Create a sandbox factory with a captured-output byte cap.
+
+        `now` is the clock `SandboxContext.deadline_at` is measured on (default: system UTC).
+        """
         if max_stdout_bytes < 0:
             msg = "max_stdout_bytes must be non-negative"
             raise ValueError(msg)
         self._max_stdout_bytes = max_stdout_bytes
+        self._now: Callable[[], datetime] = (lambda: datetime.now(UTC)) if now is None else now
 
     def open(self, context: SandboxContext) -> AbstractContextManager[MontySandboxSession]:
         """Open a disposable session exposing context.host_functions."""
-        return MontySandboxSession(context, self._max_stdout_bytes)
+        return MontySandboxSession(_resolve_deadline(context, self._now), self._max_stdout_bytes)

@@ -54,6 +54,25 @@ IdempotentReplay = IdempotentReplayError
 """Alias kept for callers that catch IdempotentReplay by name."""
 
 
+class JournalIntegrityError(IrisError):
+    """drive() found the journal and the core disagreeing about one commit.
+
+    An append whose idempotency key was already used with a different payload means a
+    nondeterministic core step or a journal defect, never a lost lease (a fenced worker's
+    key carries its own lease token). It is not retryable: the same input fails again.
+
+    SPEC §5.1 step 4, §5.13.
+    """
+
+    code = "journal_integrity"
+
+    def __init__(self, session_id: str, detail: str) -> None:
+        """Store the session id and what disagreed."""
+        self.session_id = session_id
+        self.detail = detail
+        super().__init__(f"session {session_id}: journal integrity violation: {detail}")
+
+
 class UnsupportedAnchorError(IrisError):
     """The latest compaction anchor has a missing or unknown `anchor_version`."""
 
