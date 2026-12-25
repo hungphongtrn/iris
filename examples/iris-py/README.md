@@ -3,7 +3,7 @@
 This directory is the Python implementation of the language-agnostic iris spec in
 [`../../spec/`](../../spec/). Run every command below from `examples/iris-py/`.
 
-> **Status: beta, v0.3.0.** 1152 tests pass, including every conformance vector in `../../spec/conformance/`.
+> **Status: beta, v0.4.0.** 1168 tests pass, including every conformance vector in `../../spec/conformance/`.
 
 What iris is and why it is built this way: [the root README](../../README.md) and
 [DECISIONS.md](../../DECISIONS.md). This implementation uses Pydantic v2 models for
@@ -196,6 +196,13 @@ tagged union on `op`:
 | `create_session` | `session_id?, input?, stream_offset=0` | Allocate/ensure a session id; drives `input` when provided |
 | `fork` | `source_session_id, at_offset, new_session_id` | Journal fork without copying rows |
 
+A stream position that retention has deleted (SPEC §5.13) answers `read_stream` with status 410:
+`{"ok":false,"status":410,"error":{"code":"stream_position_gone","message":...,"earliest_offset":N}}`.
+It is not retryable: load the conversation again and read from `earliest_offset`. The other ops
+that attach a stream page have already committed by then, so they keep their status and outcome and
+answer `"stream": null` with the same object in `"stream_error"`. `stream_offset` defaults to 0, so
+once a session is pruned a caller that omits it always gets this.
+
 Invalid input returns a 400-style error (`{"ok":false,"status":400,"error":{...}}` for plain
 invokes; `{"statusCode":400,"body":...}` for proxy events) and never crashes the handler.
 Identifiers (`session_id`, `wake_id`, fork ids, `call_id`, tenant/actor/scope strings) are validated
@@ -293,8 +300,12 @@ Choices specific to this implementation (the spec does not require them):
 
 ## Before production
 
-- Schedule `iris.adapters.postgres.retention.prune_expired`, and add `created_at` indexes to
-  `idempotency_keys` and `stream_events`; both tables grow until pruned.
+- Schedule `iris.adapters.postgres.retention.prune_expired`, and add a `created_at` index to
+  `idempotency_keys`; it and `stream_events` grow until pruned. The `stream_events` prune scans
+  the whole table.
+- Once `prune_expired` runs, clients can get `stream_position_gone` and must load the conversation
+  again. This reference has no operation that returns the conversation, so the deployment must
+  provide one.
 - Send a `request_id` with every request that might be redelivered; it becomes the message's
   `message_id`.
 - Turn on `IRIS_AUDIT_LLM_REQUESTS` so failure traces include the full model request.

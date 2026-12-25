@@ -9,10 +9,13 @@ from typing import TYPE_CHECKING
 from iris.adapters.lambda_ import runtime as runtime_module
 from iris.adapters.lambda_.handler import handler
 from iris.adapters.lambda_.principal import IamPrincipalRule, RequestContextPrincipalResolver
-from iris.adapters.memory import chat_response
+from iris.adapters.memory import InMemoryJournal, chat_response
+from iris.core.types import TextDelta
 
 if TYPE_CHECKING:
     import pytest
+
+    from iris.adapters.lambda_.runtime import Runtime
 
 from lambda_helpers import (
     BareContext,
@@ -70,6 +73,65 @@ def test_drive_happy_path_returns_outcome_and_stream_page() -> None:
     assert stream_events(after) == []
     after_stream = as_dict(after["stream"])
     assert after_stream["up_to_date"] is True
+
+
+def _prune(runtime: Runtime, session_id: str, before_offset: int) -> None:
+    journal = runtime.journal
+    assert isinstance(journal, InMemoryJournal)
+    journal.delete_stream_events(session_id, before_offset)
+
+
+def _write_events(runtime: Runtime, session_id: str, count: int) -> None:
+    """Commit stream events only: a session with no message and no owner."""
+    token = runtime.journal.acquire_lease(session_id, 60, runtime.clock.now())
+    events = [TextDelta(generation_id="g", delta=str(i)) for i in range(count)]
+    runtime.journal.append(session_id, 0, token, "events", [], list(events))
+    runtime.journal.release_lease(session_id, token)
+
+
+def test_read_stream_of_a_deleted_position_is_410() -> None:
+    runtime = make_memory_runtime()
+    _write_events(runtime, "s", 3)
+    _prune(runtime, "s", 2)
+    envelope = {"op": "read_stream", "session_id": "s", "offset": 0}
+
+    plain = invoke(runtime, envelope)
+    proxied = invoke(runtime, {"requestContext": {}, "httpMethod": "POST", "body": envelope})
+
+    assert proxied["statusCode"] == 410
+    body = proxied["body"]
+    assert isinstance(body, str)
+    assert as_dict(json.loads(body))["error"] == plain["error"]
+    assert (plain["ok"], plain["status"]) == (False, 410)
+    assert "retryable" not in plain
+    error = as_dict(plain["error"])
+    assert (error["code"], error["earliest_offset"]) == ("stream_position_gone", 2)
+
+
+def test_committed_operations_on_a_pruned_stream_keep_their_outcome() -> None:
+    model = make_scripted_model(chat_response(content="one"), chat_response(content="two"))
+    runtime = make_memory_runtime(model=model)
+    drive(runtime, "s", user_input("first"))
+    _prune(runtime, "s", 1)
+    _write_events(runtime, "no-message", 1)
+    _prune(runtime, "no-message", 1)
+
+    responses = [
+        drive(runtime, "s", user_input("second")),
+        invoke(runtime, {"op": "recover", "session_id": "s"}),
+        invoke(runtime, {"op": "recover", "session_id": "no-message"}),
+        invoke(runtime, {"op": "wake", "session_id": "s", "wake_id": "stale"}),
+        invoke(runtime, {"op": "cancel", "session_id": "s", "run_id": "over"}),
+        invoke(runtime, {"op": "create_session", "session_id": "s"}),
+    ]
+
+    for response in responses:
+        assert response["ok"] is True
+        assert response["stream"] is None
+        error = as_dict(response["stream_error"])
+        assert (error["code"], error["earliest_offset"]) == ("stream_position_gone", 1)
+    assert as_dict(responses[0]["outcome"])["type"] == "turn.done"
+    assert [as_dict(r["outcome"])["type"] for r in responses[1:5]] == ["noop"] * 4
 
 
 def test_drive_rejects_invalid_input_and_never_crashes() -> None:

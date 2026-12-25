@@ -71,6 +71,12 @@ Every step is a JSON object with an `op` and an `expect`. `expect` is one of:
 | `request_cancel` | `session`, `run_id` | `request_cancel(session, run_id)` | none |
 | `cancel_requested` | `session`, `run_id` | `cancel_requested(session, run_id)` | `{requested}` (boolean) |
 | `advance_clock` | `seconds` | none: move the test clock forward | none (no `expect`) |
+| `delete_stream_events` | `session`, `before_offset` | runner hook, see below | none |
+
+`delete_stream_events` is **not** a `Journal` method. The runner deletes that session's stream
+events with offset < `before_offset`, as a retention policy would, by whatever means the journal
+under test offers. A port whose journal never deletes stream events may skip the vectors that use
+it.
 
 Result objects use the field names of the SPEC types (`JournalRead`, `AppendResult`,
 `Rehydration`, `StreamPage`). Records and stream events in results use the wire form of
@@ -85,9 +91,11 @@ them to this shape before comparing.
 | `conflict` | CAS offset mismatch on append, or any `fork` failure: unknown source, existing target, `at_offset` beyond the source tail (`ConflictError`). |
 | `idempotent_replay_mismatch` | An idempotency key was reused with a different payload (`IdempotentReplayError`). |
 | `invalid_argument` | A malformed request: negative `ttl_s`, or an append with no records and no stream events (`ValueError` in the Python reference). |
+| `stream_position_gone` | A stream read before the earliest event still kept (`StreamPositionGoneError`, §5.13). |
 
-Vectors check only the code, not message text or extra error fields such as the offsets
-carried by a CAS conflict.
+For `stream_position_gone` the `expect` also has `earliest_offset`, which the error must carry:
+`{"error": "stream_position_gone", "earliest_offset": 2}`. Otherwise vectors check only the code,
+not message text or extra error fields such as the offsets carried by a CAS conflict.
 
 ## Matching rules for `expect`
 
@@ -116,9 +124,9 @@ test clock, or its runner must translate `advance_clock` into a real delay with 
 - Concurrent writers (SPEC §5.11 threads or processes): the vectors are sequential. Implementations
   should add their own concurrency test: N workers racing for the lease and appending, after which
   offsets are contiguous, no record is lost, and the outbox length equals the number of commits.
-- Exact boundary instants of lease expiry, negative fork offsets, and stream reads beyond the end
-  of the outbox other than `events: []` / `up_to_date: true`.
-- The content of error messages and error detail fields.
+- Exact boundary instants of lease expiry and negative fork offsets.
+- The content of error messages and error detail fields other than `earliest_offset`.
+- Which events a retention policy deletes (that it deletes only from the oldest on, §5.13).
 - `closed` is only checked on an empty unknown session (`false`; SPEC §2.6).
 
 ## Adding vectors

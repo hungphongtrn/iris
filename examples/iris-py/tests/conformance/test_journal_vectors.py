@@ -8,9 +8,10 @@ clock injected into the journal under test, and one fresh journal per backend.
 import json
 import re
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import jsonschema
 import pytest
@@ -18,7 +19,12 @@ from jsonschema.protocols import Validator
 
 from iris.adapters.memory import InMemoryJournal
 from iris.adapters.postgres.journal import PgJournal
-from iris.core.errors import ConflictError, IdempotentReplayError, LeaseError
+from iris.core.errors import (
+    ConflictError,
+    IdempotentReplayError,
+    LeaseError,
+    StreamPositionGoneError,
+)
 from iris.core.protocols import Journal
 from iris.core.types import (
     ClientStreamEvent,
@@ -28,9 +34,6 @@ from iris.core.types import (
     parse_stream_event,
 )
 from tests.pg.helpers import FakeClock, PgConnection
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 SPEC_DIR = Path(__file__).resolve().parents[4] / "spec"
 VECTORS_PATH = SPEC_DIR / "conformance" / "journal.json"
@@ -51,6 +54,7 @@ _OPS = {
     "advance_clock",
     "request_cancel",
     "cancel_requested",
+    "delete_stream_events",
 }
 
 
@@ -62,6 +66,8 @@ def _error_code(exc: Exception) -> str | None:
         return "conflict"
     if isinstance(exc, IdempotentReplayError):
         return "idempotent_replay_mismatch"
+    if isinstance(exc, StreamPositionGoneError):
+        return exc.code
     if isinstance(exc, ValueError):
         return "invalid_argument"
     return None
@@ -102,8 +108,15 @@ def _validators() -> tuple[Validator, Validator]:
 class _Run:
     """State of one vector execution against one journal."""
 
-    def __init__(self, journal: Journal, clock: FakeClock, prefix: str) -> None:
+    def __init__(
+        self,
+        journal: Journal,
+        clock: FakeClock,
+        prefix: str,
+        delete_stream_events: Callable[[str, int], None],
+    ) -> None:
         self.journal = journal
+        self.delete_stream_events = delete_stream_events
         self.clock = clock
         self.prefix = prefix
         self.tokens: dict[str, LeaseToken] = {}
@@ -169,6 +182,9 @@ class _Run:
         requested = self.journal.cancel_requested(self.sid(step["session"]), step["run_id"])
         return {"requested": requested}
 
+    def _op_delete_stream_events(self, step: dict[str, Any]) -> None:
+        self.delete_stream_events(self.sid(step["session"]), step["before_offset"])
+
     def _op_advance_clock(self, step: dict[str, Any]) -> None:
         self.clock.advance(step["seconds"])
 
@@ -184,14 +200,27 @@ def _check_vector_shape(vector: dict[str, Any]) -> None:
             event_validator.validate(event)
 
 
-def _make_memory(clock: FakeClock, request: pytest.FixtureRequest) -> Journal:
+type _Backend = tuple[Journal, Callable[[str, int], None]]
+"""A journal and the runner hook that deletes its stream events."""
+
+
+def _make_memory(clock: FakeClock, request: pytest.FixtureRequest) -> _Backend:
     del request
-    return InMemoryJournal(clock=clock.now)
+    journal = InMemoryJournal(clock=clock.now)
+    return journal, journal.delete_stream_events
 
 
-def _make_pg(clock: FakeClock, request: pytest.FixtureRequest) -> Journal:
+def _make_pg(clock: FakeClock, request: pytest.FixtureRequest) -> _Backend:
     connect: Callable[[], PgConnection] = request.getfixturevalue("connect")
-    return PgJournal(connect, clock=clock.now)
+
+    def delete_stream_events(session_id: str, before_offset: int) -> None:
+        with connect() as conn:
+            conn.execute(
+                'DELETE FROM stream_events WHERE stream_id = %s AND "offset" < %s',
+                (session_id, before_offset),
+            )
+
+    return PgJournal(connect, clock=clock.now), delete_stream_events
 
 
 _FACTORIES = {"memory": _make_memory, "pg": _make_pg}
@@ -211,9 +240,9 @@ def test_journal_vector(
     """Run one journal vector step by step against one backend."""
     _check_vector_shape(vector)
     clock = FakeClock(datetime.fromisoformat(_DOC["initial_clock"]).astimezone(UTC))
-    journal = _FACTORIES[backend](clock, request)
+    journal, delete_stream_events = _FACTORIES[backend](clock, request)
     safe_id = re.sub(r"[^a-z0-9]+", "-", vector["id"])
-    run = _Run(journal, clock, f"jv-{safe_id}-{uuid.uuid4().hex[:8]}")
+    run = _Run(journal, clock, f"jv-{safe_id}-{uuid.uuid4().hex[:8]}", delete_stream_events)
     for index, step in enumerate(vector["steps"]):
         where = f"{vector['id']} step {index} ({step['op']})"
         expect = step.get("expect", "ok")
@@ -221,6 +250,8 @@ def test_journal_vector(
             with pytest.raises(Exception) as caught:  # noqa: PT011  # the portable code is asserted below
                 run.dispatch(step)
             assert _error_code(caught.value) == expect["error"], where
+            if isinstance(caught.value, StreamPositionGoneError):
+                assert caught.value.earliest_offset == expect["earliest_offset"], where
             continue
         result = run.dispatch(step)
         if isinstance(expect, dict):

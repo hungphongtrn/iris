@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 -- as journal_records. stream_id == session_id in this version (per-session stream).
 -- Retain only as long as client cursors need; prune old rows with
 -- retention.py prune_outbox / prune_expired (no implicit delete on append).
+-- Delete only from the oldest offset on: readers rely on the kept rows having no
+-- hole, and take sessions.stream_offset as the tail (SPEC §5.13).
 CREATE TABLE IF NOT EXISTS stream_events (
     stream_id text NOT NULL,
     "offset" bigint NOT NULL,

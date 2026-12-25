@@ -1,6 +1,6 @@
 # iris Specification
 
-Version 0.3.0 (beta). Every record and event in this version carries wire-format version `v: 1`
+Version 0.4.0 (beta). Every record and event in this version carries wire-format version `v: 1`
 (§6).
 
 iris is a tiny, spec-first, serverless-first durable agent core. It consists of:
@@ -216,6 +216,8 @@ that generation (§5.12).
 Stream events carry an optional `offset` assigned by the outbox. Clients resume from
 `StreamPage.next_offset`; `up_to_date=true` means caught up for now, `closed=true` means no future
 events will ever be appended (not used in this version; always `false` from reference adapters).
+A position whose event was deleted is answered with `StreamPositionGoneError`, never with later
+events (§5.13).
 
 ### 2.7 Sandbox results and control signals
 
@@ -364,7 +366,9 @@ Durable append-only log with fenced lease, CAS, idempotency, transactional outbo
 - `read_from_latest_compaction(session_id) -> Rehydration(compaction?, records, tail_offset)`:
   latest `CompactionRecord` with `offset < tail`; `records` are those with
   `offset > compaction.offset` (all records if none). O(tail) rehydration.
-- `read_stream(session_id, offset, limit=100) -> StreamPage`: outbox reader.
+- `read_stream(session_id, offset, limit=100) -> StreamPage`: outbox reader. Raises
+  `StreamPositionGoneError(offset, earliest_offset)` when `offset` is before the earliest event
+  still kept (§5.13).
 - `request_cancel(session_id, run_id)`: durably sets the cancel flag of that run. One small write:
   it needs no lease, does not wait for the lease holder, and touches no record, offset, stream or
   lease. Idempotent. An unknown session or a run that is over: no effect (not an error, creates no
@@ -372,8 +376,8 @@ Durable append-only log with fenced lease, CAS, idempotency, transactional outbo
   flag per run, not a queue: nothing else can be put there.
 - `cancel_requested(session_id, run_id) -> bool`: lease-free read of that flag.
 
-Errors: `ConflictError`, `LeaseError`, `IdempotentReplayError`. These name error kinds; a port
-maps each to its own error type.
+Errors: `ConflictError`, `LeaseError`, `IdempotentReplayError`, `StreamPositionGoneError`. These
+name error kinds; a port maps each to its own error type.
 
 ### 3.2 `StreamSink`
 
@@ -381,6 +385,7 @@ Read-only in the core design: `read(stream_id, offset) -> StreamPage(events, nex
 up_to_date, closed)`. There is **no** fire-and-forget publish: stream events are written through
 `Journal.append(stream_events=...)` in the same transaction as journal records (transactional
 outbox), eliminating journal/stream split-brain. Stream id is `session_id` in this version.
+`read` raises `StreamPositionGoneError` in the same case as `read_stream` (§3.1).
 
 ### 3.3 `Sandbox`, `SandboxSession`, `HostBridge`
 
@@ -1396,6 +1401,24 @@ unless `generation.aborted` names it, and then discards them; every generation w
 kept gets one. The text of an interrupted reply is kept. Private journal data never appears in stream
 events.
 
+**Delivery is the deployment's choice.** iris guarantees the stream, not how it travels: events are
+numbered from 0 without holes, ordered by offset, and a reader that continues from `next_offset`
+misses nothing. If that position is no longer kept, the reader is told so. A deployment MAY deliver
+the stream in any way that keeps the offsets and passes this answer on. Examples, none of them
+required: WebSocket, long polling, server-sent events (SSE), Durable Streams.
+
+**When the position is gone.** On `StreamPositionGoneError` a client discards what it built from the
+stream, loads the conversation from the host, and continues reading from `earliest_offset`. If that
+position is gone too by then, it starts over. How a host serves the conversation is its own choice,
+but a host that deletes stream events MUST offer it, with everything a client would otherwise build
+from the stream: the messages, the tool calls, and an open run with its pending approval, each with
+the ids its stream events carry (`run_id`, `message_id`, `generation_id`, `step_key`, `call_id`,
+`wake_id`). Kept events can repeat what was loaded, and MUST NOT duplicate or undo it: the client
+ignores the `text.delta`s of a generation whose message it loaded, and a finished tool call,
+approval or run stays finished. If a run was open when the conversation was loaded, the first part
+of its current reply may be among the deleted events, so the client loads once more when that run
+ends or parks.
+
 ### 5.13 Journal backend semantics (shared contract)
 
 All Journal implementations must agree on these points; the shared
@@ -1418,6 +1441,13 @@ contract suite enforces them:
   available, including when the returned page is exactly `limit` events long.
 - **Lease TTL.** `ttl_s = 0` is accepted and yields an already-expired lease (a later append
   raises `LeaseError`); negative TTLs are rejected as an invalid argument.
+- **Stream retention.** A host MAY delete old stream events; the journal records stay. It deletes
+  from the oldest event on, so the kept events have no hole, and the numbering never restarts. The
+  earliest position is the offset of the oldest kept event, or the tail (the next offset to be
+  assigned) when none is kept. A read before it raises `StreamPositionGoneError` with that
+  `earliest_offset`; it MUST NOT return later events or an empty page. A read at or past the tail is
+  a normal page: no events, `up_to_date=true`, `next_offset` equal to the requested offset. A stream
+  that never had an event has no gone position.
 
 ---
 
@@ -1430,7 +1460,9 @@ contract suite enforces them:
   record/union type handled explicitly.
 - Before 1.0 a minor spec version may make a breaking change without raising `v`; `DECISIONS.md`
   lists each one. 0.2 and 0.3 workers MUST NOT share sessions (a 0.2 reader ignores
-  `result_artifact`); 0.3 reads 0.2 journals.
+  `result_artifact`); 0.3 reads 0.2 journals. 0.3 and 0.4 workers may share sessions (journal
+  records are unchanged), but a 0.3 reader still skips deleted events silently, and a 0.3
+  retention job can leave holes, so stop it when upgrading.
 - `spec/schema.json` is generated from the reference models by
   `examples/iris-py/scripts/export_schema.py`; the reference's tests fail when the committed
   file is stale. Every tagged union member requires `type` and `v` on the wire. Names under

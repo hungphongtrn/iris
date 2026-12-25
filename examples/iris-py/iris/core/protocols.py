@@ -213,6 +213,9 @@ class Journal(Protocol):
             StreamPage with offset-stamped events, next_offset cursor, up_to_date flag
             (True when no further events are currently available) and closed flag
             (False in this version; True only if the adapter finalized/closed the stream).
+
+        Raises:
+            StreamPositionGoneError: `offset` is before the earliest event still kept.
         """
 
     def request_cancel(self, session_id: str, run_id: str) -> None:
@@ -249,6 +252,9 @@ class StreamSink(Protocol):
         Returns:
             StreamPage(events, next_offset, up_to_date, closed). Events are ordered by
             offset and carry offset >= the requested offset.
+
+        Raises:
+            StreamPositionGoneError: `offset` is before the earliest event still kept.
         """
 
 

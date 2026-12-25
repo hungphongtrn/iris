@@ -519,6 +519,79 @@
         {"op":"cancel_requested","session":"fork","run_id":"run-1","expect":{"requested":false}},
         {"op":"cancel_requested","session":"s","run_id":"run-1","expect":{"requested":true}}
       ]
+    },
+    {
+      "id": "stream-read-before-earliest-is-gone",
+      "description": "A read before the earliest kept event raises stream_position_gone, never returns later events.",
+      "spec": ["SPEC.md stream retention (\u00a75.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":"ok"},
+        {"op":"delete_stream_events","session":"s","before_offset":2,"expect":"ok"},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"error":"stream_position_gone","earliest_offset":2}},
+        {"op":"read_stream","session":"s","offset":1,"expect":{"error":"stream_position_gone","earliest_offset":2}}
+      ]
+    },
+    {
+      "id": "stream-read-from-earliest-returns-kept-events",
+      "description": "A read from exactly the earliest kept offset returns the kept events.",
+      "spec": ["SPEC.md stream retention (\u00a75.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":"ok"},
+        {"op":"delete_stream_events","session":"s","before_offset":1,"expect":"ok"},
+        {"op":"read_stream","session":"s","offset":1,"expect":{"events":[{"offset":1,"delta":"chunk-1"},{"offset":2,"delta":"chunk-2"}],"next_offset":3,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "stream-all-deleted-is-gone-before-the-tail",
+      "description": "With every event deleted the earliest offset is the tail; a read at the tail is an empty page.",
+      "spec": ["SPEC.md stream retention (\u00a75.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":"ok"},
+        {"op":"delete_stream_events","session":"s","before_offset":3,"expect":"ok"},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"error":"stream_position_gone","earliest_offset":3}},
+        {"op":"read_stream","session":"s","offset":2,"expect":{"error":"stream_position_gone","earliest_offset":3}},
+        {"op":"read_stream","session":"s","offset":3,"expect":{"events":[],"next_offset":3,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "stream-append-after-all-deleted-continues-numbering",
+      "description": "Deletion never moves the tail: a later event takes the next offset and offset 0 stays gone.",
+      "spec": ["SPEC.md stream retention (\u00a75.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":"ok"},
+        {"op":"delete_stream_events","session":"s","before_offset":3,"expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k1","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-3"}],"expect":"ok"},
+        {"op":"read_stream","session":"s","offset":3,"expect":{"events":[{"offset":3,"delta":"chunk-3"}],"next_offset":4,"up_to_date":true}},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"error":"stream_position_gone","earliest_offset":3}}
+      ]
+    },
+    {
+      "id": "stream-read-at-or-past-tail-is-empty",
+      "description": "A read at or past the tail is a normal empty page whose next_offset is the requested offset.",
+      "spec": ["SPEC.md stream retention (\u00a75.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-2"}],"expect":"ok"},
+        {"op":"read_stream","session":"s","offset":3,"expect":{"events":[],"next_offset":3,"up_to_date":true}},
+        {"op":"read_stream","session":"s","offset":10,"expect":{"events":[],"next_offset":10,"up_to_date":true}}
+      ]
+    },
+    {
+      "id": "fork-of-pruned-session-stream-is-not-gone",
+      "description": "A fork of a session with deleted stream events has its own stream from 0, which is not gone.",
+      "spec": ["SPEC.md stream retention (\u00a75.13)"],
+      "steps": [
+        {"op":"acquire_lease","session":"s","ttl_s":3600,"bind":"t1","expect":"ok"},
+        {"op":"append","session":"s","token":"t1","expected_offset":0,"idempotency_key":"k0","records":[{"v":1,"type":"step.started","step_key":"run.t0.c0","tool":"echo","args_hash":"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}],"stream_events":[{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-0"},{"v":1,"type":"text.delta","generation_id":"g1","delta":"chunk-1"}],"expect":"ok"},
+        {"op":"delete_stream_events","session":"s","before_offset":2,"expect":"ok"},
+        {"op":"read_stream","session":"s","offset":0,"expect":{"error":"stream_position_gone","earliest_offset":2}},
+        {"op":"fork","source":"s","at_offset":1,"new_session":"fork","expect":"ok"},
+        {"op":"read_stream","session":"fork","offset":0,"expect":{"events":[],"next_offset":0,"up_to_date":true}}
+      ]
     }
   ]
 }

@@ -743,6 +743,9 @@ class PgJournal:
 
         Returns:
             StreamPage with offset-stamped events and the resume cursor.
+
+        Raises:
+            StreamPositionGoneError: offset is before the earliest event still kept.
         """
         with self._connection() as conn, conn.transaction():
             return read_outbox_page(conn, session_id, offset, limit)
