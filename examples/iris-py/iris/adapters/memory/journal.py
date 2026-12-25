@@ -12,7 +12,12 @@ from datetime import UTC, datetime, timedelta
 from typing import override
 
 from iris.core.canonical import canonical_json
-from iris.core.errors import ConflictError, IdempotentReplayError, LeaseError
+from iris.core.errors import (
+    ConflictError,
+    IdempotentReplayError,
+    LeaseError,
+    StreamPositionGoneError,
+)
 from iris.core.protocols import Journal
 from iris.core.types import (
     AppendResult,
@@ -44,6 +49,9 @@ class _Session:
         self.lease_seq = 0
         self.idempotency: dict[str, tuple[str, AppendResult]] = {}
         self.stream: list[ClientStreamEvent] = []
+        """Kept stream events: a suffix of everything committed."""
+        self.stream_tail = 0
+        """Next stream offset to assign; deleting events never moves it."""
         self.cancels: set[str] = set()
         """Run ids whose cancel flag is set; a fork starts with none."""
 
@@ -135,13 +143,14 @@ class InMemoryJournal(Journal):
                 record.model_copy(update={"offset": base + index})
                 for index, record in enumerate(records)
             ]
-            stream_base = len(session.stream)
+            stream_base = session.stream_tail
             stream_stamped = [
                 event.model_copy(update={"offset": stream_base + index})
                 for index, event in enumerate(events)
             ]
             session.records.extend(stamped)
             session.stream.extend(stream_stamped)
+            session.stream_tail += len(stream_stamped)
             session.tail = base + len(stamped)
             result = AppendResult(
                 next_offset=session.tail,
@@ -235,17 +244,33 @@ class InMemoryJournal(Journal):
     @override
     def read_stream(self, session_id: str, offset: int, limit: int = 100) -> StreamPage:
         """Read one page of the client-safe outbox stream."""
+        if offset < 0:
+            msg = "stream offset must be non-negative"
+            raise ValueError(msg)
         with self._lock:
             session = self._session(session_id)
             events: list[ClientStreamEvent] = [] if session is None else session.stream
-            page = events[offset : offset + limit]
+            tail = 0 if session is None else session.stream_tail
+            earliest = tail - len(events)
+            if offset < earliest:
+                raise StreamPositionGoneError(session_id, offset, earliest)
+            page = events[offset - earliest : offset - earliest + limit]
             next_offset = offset + len(page)
             return StreamPage(
                 events=page,
                 next_offset=next_offset,
-                up_to_date=next_offset >= len(events),
+                up_to_date=next_offset >= tail,
                 closed=False,
             )
+
+    # ------------------------------------------------------------------ retention
+
+    def delete_stream_events(self, session_id: str, before_offset: int) -> None:
+        """Delete the session's stream events with offset < before_offset (retention)."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                session.stream = [e for e in session.stream if (e.offset or 0) >= before_offset]
 
     # ------------------------------------------------------------------ test helpers
 
@@ -259,7 +284,7 @@ class InMemoryJournal(Journal):
         """Number of committed stream events (test/inspection helper)."""
         with self._lock:
             session = self._require(session_id)
-            return len(session.stream)
+            return session.stream_tail
 
     def raw_records(self, session_id: str) -> list[JournalRecord]:
         """Full visible record list (test/inspection helper)."""

@@ -5,16 +5,17 @@ by these helpers (compaction anchors bound rehydration instead). Two derived
 tables have no natural upper bound and need an external periodic prune job:
 
   * stream_events: the client-safe outbox. Prune rows older than the client
-    cursor retention window; clients that have not read past the cutoff lose
-    those events.
+    cursor retention window; a read from a deleted offset raises
+    StreamPositionGoneError (SPEC §5.13).
   * idempotency_keys: retry dedupe records. Prune rows older than the maximum
     retry window of any caller (an ambiguous retry after the cutoff may execute
     again instead of replaying).
 
-All deletes are keyed on created_at < cutoff (the row timestamp written by
-Journal.append from the injected clock). Run prune_expired in one short
-transaction; no table is locked across calls and the DELETE uses the created_at
-column with bounded batches if the caller supplies a batch size.
+Deletes are keyed on created_at < cutoff (the row timestamp written by
+Journal.append from the injected clock). Stream events go only from the oldest
+on: each stream is cut at its first event with created_at >= cutoff, so a worker
+with a slow clock cannot leave a hole. Run prune_expired in one short
+transaction; no table is locked across calls.
 """
 
 from __future__ import annotations
@@ -27,8 +28,14 @@ if TYPE_CHECKING:
     from iris.adapters.postgres.stream import PgConnection
 
 PRUNE_STREAM_EVENTS_SQL = """
-    DELETE FROM stream_events
-    WHERE created_at < %s
+    DELETE FROM stream_events AS e
+    USING (
+        SELECT stream_id, min("offset") FILTER (WHERE created_at >= %s) AS first_kept
+        FROM stream_events
+        GROUP BY stream_id
+    ) AS k
+    WHERE e.stream_id = k.stream_id
+      AND (k.first_kept IS NULL OR e."offset" < k.first_kept)
 """
 
 PRUNE_IDEMPOTENCY_KEYS_SQL = """
@@ -59,7 +66,7 @@ def _cutoff(before: datetime) -> datetime:
 
 
 def prune_outbox(conn: PgConnection, before: datetime) -> int:
-    """Delete outbox stream events created strictly before the cutoff.
+    """Delete each stream's oldest events, up to the first one not older than the cutoff.
 
     Args:
         conn: Connection with the schema on its search_path.

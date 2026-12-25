@@ -12,6 +12,7 @@ from typing import Any
 from psycopg import Connection
 
 from iris.adapters.postgres.pool import ConnectionPool, shared_pool
+from iris.core.errors import StreamPositionGoneError
 from iris.core.types import STREAM_EVENT_ADAPTER, StreamPage
 
 type PgConnection = Connection[tuple[Any, ...]]
@@ -20,12 +21,19 @@ type PgConnection = Connection[tuple[Any, ...]]
 DEFAULT_STREAM_PAGE_LIMIT = 100
 """Default outbox page size for StreamSink.read()."""
 
+# One statement, so the tail and the events come from one snapshot.
 _READ_SQL = """
-    SELECT "offset", payload
-    FROM stream_events
-    WHERE stream_id = %s AND "offset" >= %s
-    ORDER BY "offset"
-    LIMIT %s
+    SELECT s.stream_offset, e."offset", e.payload
+    FROM sessions AS s
+    LEFT JOIN LATERAL (
+        SELECT "offset", payload
+        FROM stream_events
+        WHERE stream_id = s.session_id AND "offset" >= %s
+        ORDER BY "offset"
+        LIMIT %s
+    ) AS e ON TRUE
+    WHERE s.session_id = %s
+    ORDER BY e."offset"
 """
 
 
@@ -76,6 +84,7 @@ def read_outbox_page(
 
     Raises:
         ValueError: If offset or limit is negative.
+        StreamPositionGoneError: If offset is before the earliest event still kept.
     """
     if offset < 0:
         msg = "stream offset must be non-negative"
@@ -83,11 +92,21 @@ def read_outbox_page(
     if limit <= 0:
         msg = "stream page limit must be positive"
         raise ValueError(msg)
-    rows = conn.execute(_READ_SQL, (stream_id, offset, limit + 1)).fetchall()
+    found = conn.execute(_READ_SQL, (offset, limit + 1, stream_id)).fetchall()
+    tail = found[0][0] if found else 0
+    rows = [(row_offset, payload) for _, row_offset, payload in found if row_offset is not None]
+    # Only a prefix is ever deleted, so a gap before the first row means it is the earliest.
+    earliest = rows[0][0] if rows else tail
+    if offset < earliest:
+        raise StreamPositionGoneError(stream_id, offset, earliest)
     has_more = len(rows) > limit
     events = []
     next_offset = offset
     for row_offset, payload in rows[:limit]:
+        # An earlier version's prune could leave a hole. Stop, so the next read reports it.
+        if row_offset != next_offset:
+            has_more = True
+            break
         event = STREAM_EVENT_ADAPTER.validate_python(payload)
         events.append(event.model_copy(update={"offset": row_offset}))
         next_offset = row_offset + 1
@@ -139,6 +158,9 @@ class PgStreamSink:
 
         Returns:
             One StreamPage; next_offset is the resume cursor.
+
+        Raises:
+            StreamPositionGoneError: offset is before the earliest event still kept.
         """
         with self._pool.connection() as conn, conn.transaction():
             return read_outbox_page(conn, stream_id, offset, self._limit)

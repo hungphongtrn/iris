@@ -23,6 +23,7 @@ from iris.core.errors import (
     ArtifactNotFoundError,
     ModelCallError,
     ParkExecutionError,
+    StreamPositionGoneError,
 )
 from iris.core.protocols import ModelResult
 from iris.core.types import (
@@ -78,6 +79,13 @@ def test_stream_sink_reads_outbox() -> None:
     assert page.next_offset == 1
     assert page.up_to_date is True
     assert sink.read("s1", 1).events == []
+    with pytest.raises(ValueError, match="non-negative"):
+        sink.read("s1", -1)
+    journal.delete_stream_events("s1", 5)
+    assert journal.stream_length("s1") == 1
+    with pytest.raises(StreamPositionGoneError) as gone:
+        sink.read("s1", 0)
+    assert (gone.value.offset, gone.value.earliest_offset) == (0, 1)
 
 
 def test_tool_registry_manifest_search_and_skills() -> None:

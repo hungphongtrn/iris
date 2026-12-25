@@ -6,7 +6,7 @@ spec wins and this file is the one to fix.
 
 ## Changing the spec
 
-- The spec is frozen at `v0.3.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
+- The spec is frozen at `v0.4.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
   vectors) needs a real failure trace (journal records from an actual agent) or a script that
   reproduces the failure against the reference, attached to a new entry in this file, and a
   conformance vector that pins the fix. A hypothetical scenario is not enough.
@@ -212,6 +212,71 @@ The wire `v` stays 1 (SPEC §6).
   message; single-flight `drive()`; durable files after a finished command; artifacts kept as long
   as the journal.
 - **Deployment:** 0.2 and 0.3 workers must not share sessions; 0.3 reads 0.2 journals.
+
+## 0.4.0
+
+A host may delete old stream events. The spec did not say what a reader gets for an offset whose
+event is gone.
+
+### A deleted stream position
+
+- **Changed.** A read before the earliest kept event raises `StreamPositionGoneError`
+  (`stream_position_gone`) with `earliest_offset`; a read at or past the tail is unchanged.
+  Deletion takes only a prefix of a stream and never moves its tail (SPEC §2.6, §3.1, §3.2,
+  §5.13). The Lambda host answers `read_stream` with 410; a response of a committed operation
+  keeps its status and carries `stream: null` with `stream_error`. `prune_outbox` /
+  `prune_expired` now stop at a stream's first event that is not older than the cutoff. The
+  Postgres reader also ends a page before a hole that an earlier version's prune left, so the next
+  read says the position is gone. SPEC §5.12 says what a client does then, and a host that deletes
+  stream events must let clients load the conversation.
+- **Why.** A client that had fallen behind lost events without knowing it, and showed a
+  conversation with a part missing as complete.
+- **Reproduction.** Against v0.3.0 with the Postgres adapters, each stream read from offset 0
+  after `prune_expired`: (a) two events, the first older than the cutoff; (b) two events, both
+  older; (c) three events, the second written by a worker whose clock is behind.
+
+  ```text
+  (a) [(1, 'two')] next_offset=2 up_to_date=True
+  (b) [] next_offset=0 up_to_date=True
+  (c) [(0, 'one'), (2, 'three')] next_offset=3 up_to_date=True
+  ```
+
+  The in-memory journal could not delete events; with events removed from its list by hand it
+  returned later events, and numbered the next event from the length of what was left.
+- **Vectors.** `stream-read-before-earliest-is-gone`,
+  `stream-read-from-earliest-returns-kept-events`,
+  `stream-all-deleted-is-gone-before-the-tail`,
+  `stream-append-after-all-deleted-continues-numbering`, `stream-read-at-or-past-tail-is-empty`,
+  `fork-of-pruned-session-stream-is-not-gone`. The runner op `delete_stream_events` stands in for
+  a retention policy.
+
+### Delivery (wording only)
+
+- **Changed.** SPEC §5.12 says that how the stream travels is the deployment's choice.
+- **Why.** The stream's guarantees (offsets without holes, resume, a clear answer when the position
+  is gone) are what a client builds on; the transport is not part of them.
+- **Reproduction.** None; no behaviour changes.
+- **Vectors.** None.
+
+### Related work (wording only)
+
+- **Changed.** The README credits Durable Streams, which answers the same need on the delivery side.
+- **Why.** Readers should know of it. iris includes no adapter and does not claim compatibility.
+- **Reproduction.** None; no behaviour changes.
+- **Vectors.** None.
+
+### Breaking changes in 0.4.0
+
+Yes, 0.4.0 breaks:
+
+- **`Journal` / `StreamSink` ports** whose stream events can be deleted must raise
+  `StreamPositionGoneError`.
+- **Clients and hosts** must handle it. Lambda responses can carry `stream: null` with
+  `stream_error`.
+- **Hosts that delete stream events** must let clients load the conversation, with pending
+  approvals and ids (SPEC §5.12).
+- **Unchanged:** wire `v`, journal records, `schema.json`. No database migration. A deployment that
+  never deletes stream events sees no difference in reads.
 
 ## Road to 1.0
 

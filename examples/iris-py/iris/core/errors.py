@@ -54,6 +54,28 @@ IdempotentReplay = IdempotentReplayError
 """Alias kept for callers that catch IdempotentReplay by name."""
 
 
+class StreamPositionGoneError(IrisError):
+    """A stream read started before the earliest event still kept.
+
+    The host deleted older events. `earliest_offset` is the lowest offset still kept, or
+    the stream's tail (the next offset to be assigned) when none is kept.
+
+    SPEC §3.1, §5.13.
+    """
+
+    code = "stream_position_gone"
+
+    def __init__(self, session_id: str, offset: int, earliest_offset: int) -> None:
+        """Store the session id, the requested offset and the earliest readable one."""
+        self.session_id = session_id
+        self.offset = offset
+        self.earliest_offset = earliest_offset
+        super().__init__(
+            f"session {session_id}: stream offset {offset} is gone, "
+            f"earliest offset is {earliest_offset}"
+        )
+
+
 class JournalIntegrityError(IrisError):
     """drive() found the journal and the core disagreeing about one commit.
 

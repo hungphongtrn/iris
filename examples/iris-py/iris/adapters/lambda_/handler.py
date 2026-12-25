@@ -41,6 +41,7 @@ from iris.adapters.lambda_.request import (
     HTTP_ACCEPTED,
     HTTP_CONFLICT,
     HTTP_FORBIDDEN,
+    HTTP_GONE,
     HTTP_INTERNAL,
     HTTP_OK,
     HTTP_UNAUTHORIZED,
@@ -51,7 +52,12 @@ from iris.adapters.lambda_.request import (
     is_proxy_event,
 )
 from iris.adapters.lambda_.runtime import Runtime, get_runtime
-from iris.core.errors import ConflictError, JournalIntegrityError, LeaseError
+from iris.core.errors import (
+    ConflictError,
+    JournalIntegrityError,
+    LeaseError,
+    StreamPositionGoneError,
+)
 from iris.core.loop import drive
 from iris.core.types import (
     ApprovalDecision,
@@ -115,6 +121,19 @@ def _stream_page_dict(runtime: Runtime, session_id: str, offset: int) -> dict[st
     """Read a stream page and dump it as JSON-native data."""
     page = runtime.stream.read(session_id, offset)
     return cast("dict[str, object]", page.model_dump(mode="json"))
+
+
+def _gone_error(exc: StreamPositionGoneError) -> dict[str, object]:
+    """Error object for a stream position that is no longer kept."""
+    return {"code": exc.code, "message": str(exc), "earliest_offset": exc.earliest_offset}
+
+
+def _attached_stream(runtime: Runtime, session_id: str, offset: int) -> dict[str, object]:
+    """Stream fields of a committed operation: a gone position must not fail it."""
+    try:
+        return {"stream": _stream_page_dict(runtime, session_id, offset)}
+    except StreamPositionGoneError as exc:
+        return {"stream": None, "stream_error": _gone_error(exc)}
 
 
 def _retryable_payload(
@@ -200,7 +219,7 @@ def _drive_and_page(  # noqa: PLR0913  # explicit response envelope inputs
             result["retry_after_ms"] = runtime.retry_after_ms
         else:
             result["wake_scheduled"] = True
-    result["stream"] = _stream_page_dict(runtime, session_id, stream_offset)
+    result.update(_attached_stream(runtime, session_id, stream_offset))
     return HTTP_OK, result
 
 
@@ -363,7 +382,7 @@ def _create_session(
         "ok": True,
         "op": "create_session",
         "session_id": session_id,
-        "stream": _stream_page_dict(runtime, session_id, event.stream_offset),
+        **_attached_stream(runtime, session_id, event.stream_offset),
     }
 
 
@@ -402,7 +421,7 @@ def _recover(
             "op": "recover",
             "session_id": event.session_id,
             "outcome": NoOp(session_id=event.session_id, reason="idle").model_dump(mode="json"),
-            "stream": _stream_page_dict(runtime, event.session_id, event.stream_offset),
+            **_attached_stream(runtime, event.session_id, event.stream_offset),
         }
     return _drive_and_page(
         runtime,
@@ -532,6 +551,9 @@ def _process(
                 exc.retry_after_ms if exc.retry_after_ms is not None else rt.retry_after_ms
             )
         return exc.status, payload
+    except StreamPositionGoneError as exc:
+        payload = error_payload(HTTP_GONE, exc.code, str(exc))
+        return HTTP_GONE, {**payload, "error": _gone_error(exc)}
     except JournalIntegrityError as exc:
         logger.exception("journal integrity violation")
         return HTTP_INTERNAL, error_payload(HTTP_INTERNAL, exc.code, str(exc))
