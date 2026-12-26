@@ -1,6 +1,6 @@
 # iris Specification
 
-Version 0.4.0 (beta). Every record and event in this version carries wire-format version `v: 1`
+Version 0.4.1 (beta). Every record and event in this version carries wire-format version `v: 1`
 (§6).
 
 iris is a tiny, spec-first, serverless-first durable agent core. It consists of:
@@ -114,7 +114,7 @@ and `spec/schema.json` (§6; the runner contract is `spec/conformance/README.md`
 | `ArtifactRef` | `artifact_id, mime_type, size_bytes, sha256` | Opaque reference into `ArtifactStore`. The element type of `user.message.attachments`. |
 | `ExecBudget` | `max_llm_turns=8, max_tool_calls_per_turn=16, max_cost_usd=1.0, restart_limit=3, max_wakeups=3, max_deadline_continuations=8, max_output_bytes=32768` | Explicit input to `drive()`. Limits apply per **run**; counters survive compaction (§5.3). The exception is `max_tool_calls_per_turn`: it limits the `tools.call`s of one `execute` call, across its resumes (§5.3). |
 | `RunCounters` | `llm_turns, cost_usd, delay_parks, attempts{turn: n}, deadline_pauses` | Cumulative per-run budget counters checkpointed at compaction. |
-| `Usage` | `prompt_tokens, completion_tokens, total_tokens, cost?` | From OpenRouter response usage. |
+| `Usage` | `prompt_tokens, completion_tokens, total_tokens, cost?, cached_tokens?` | From the provider's reported usage. `prompt_tokens` counts all input; `cached_tokens` is the part of it read from the provider's prompt cache, absent when the provider does not report it (never `0` as a stand-in). |
 | `ChatMessage` | `role, content?, tool_calls?, tool_call_id?, name?` | OpenAI wire message. |
 | `ToolCall` | `id, type="function", function{name, arguments}` | `arguments` is a JSON-encoded string. Model-supplied `id`s are normalized to unique non-empty ids (§5.9). |
 | `ChatRequest` / `ChatResponse` | wire chat body / choices + usage | Single static tool `execute` in `tools`. |
@@ -497,6 +497,17 @@ joins their `content` in order, separated by one blank line (`"\n\n"`). It merge
 Two more: a client whose provider needs an option to report usage in a streamed reply (so that cost
 is still reported) adds it to the body it sends, and a client that cannot stream sends
 `stream: false`.
+
+**Prompt cache.** The frozen prefix and append-only history (§1) exist so that a provider can reuse
+its work on the unchanged start of each request.
+
+- Where a provider caches a prompt only when asked, the client MUST ask by default, for the history
+  as well as the system prompt. A deployment MAY turn this off. What the client adds for this (a
+  body field or a marker on a message) is a further exception to "exactly the request's wire form":
+  it changes no text, role or order, and every hash is computed on the request without it.
+- A client never sends a caching option to a provider that would refuse it.
+- When the provider reports how many input tokens it read from its cache, the client SHOULD return
+  the number as `usage.cached_tokens`, so that a cache that has stopped working can be noticed.
 
 ### 3.5 `ToolRegistry`, `ToolHandler`, `ArtifactStore`
 

@@ -1,6 +1,6 @@
 # iris
 
-> **Status: beta, spec v0.4.0 (frozen).** The Python reference implementation in
+> **Status: beta, spec v0.4.1 (frozen).** The Python reference implementation in
 > [`examples/iris-py/`](examples/iris-py/) passes every conformance vector. Until 1.0 the spec may
 > still change, but only through the rule in "Changing the spec".
 
@@ -64,7 +64,7 @@ guarantee. The Python implementation's sandbox contract is in
 
 ## Changing the spec
 
-The spec is frozen at `v0.4.0`. Any change to `spec/**` needs a real failure trace (journal
+The spec is frozen at `v0.4.1`. Any change to `spec/**` needs a real failure trace (journal
 records) from an actual agent or a reproduction against the reference, attached to its entry in
 [`DECISIONS.md`](DECISIONS.md) with a conformance vector that pins the fix. "Road to 1.0" in
 [`DECISIONS.md`](DECISIONS.md) lists what 1.0 needs.
@@ -88,4 +88,4 @@ over Durable Streams with an adapter; iris includes none and does not claim comp
 
 | Directory | Language | Stack | Status |
 |---|---|---|---|
-| [`examples/iris-py/`](examples/iris-py/) | Python 3.12 | Pydantic, Monty sandbox, Postgres, AWS Lambda, OpenRouter | reference, v0.4.0 |
+| [`examples/iris-py/`](examples/iris-py/) | Python 3.12 | Pydantic, Monty sandbox, Postgres, AWS Lambda, OpenRouter | reference, v0.4.1 |

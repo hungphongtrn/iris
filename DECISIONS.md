@@ -6,7 +6,7 @@ spec wins and this file is the one to fix.
 
 ## Changing the spec
 
-- The spec is frozen at `v0.4.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
+- The spec is frozen at `v0.4.1`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
   vectors) needs a real failure trace (journal records from an actual agent) or a script that
   reproduces the failure against the reference, attached to a new entry in this file, and a
   conformance vector that pins the fix. A hypothetical scenario is not enough.
@@ -277,6 +277,33 @@ Yes, 0.4.0 breaks:
   approvals and ids (SPEC §5.12).
 - **Unchanged:** wire `v`, journal records, `schema.json`. No database migration. A deployment that
   never deletes stream events sees no difference in reads.
+
+## 0.4.1
+
+### The prompt cache is used by default
+
+- **Changed.** A `ModelClient` whose provider caches only on request MUST ask by default, for the
+  history as well as the system prompt, and may add what the provider needs to the body it sends.
+  `Usage` gains the optional `cached_tokens` (SPEC §2.1, §3.4). In the Python reference,
+  `anthropic_cache` is now on by default and uses the request-level `cache_control`, which covers
+  the whole history; before, it was off and marked only the system message.
+- **Why.** The frozen prefix exists for the provider's cache (§1), but nothing said that the cache
+  must be used. "Exactly the request's wire form" (§3.4) even ruled out the marker some providers
+  need. A host could follow every rule and still pay full price for the same input on each call.
+- **Reproduction.** In an implementation that followed the 0.4.0 text, one answer of 8 model calls
+  read none of its input from the cache. The same shape with made-up text (8 calls in one growing
+  conversation, a model that caches only on request):
+
+  ```text
+  not asked   input 42193  cached     0  cost $0.004694
+  asked       input 42193  cached 34104  cost $0.001548
+  ```
+
+- **Vectors.** None: the shared suites use a scripted model and never build a provider's request.
+  `tests/adapters/openrouter/test_client.py` pins the reference: asked by default, only for models
+  that need it, unchanged earlier messages between calls, and `cached_tokens` read or left absent.
+- **Breaking.** No. The new field is optional; the wire `v` and existing journals are unchanged. A
+  0.4.0 client keeps working but does not meet the new default.
 
 ## Road to 1.0
 

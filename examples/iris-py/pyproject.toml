@@ -7,7 +7,7 @@ packages = ["iris"]
 
 [project]
 name = "iris"
-version = "0.4.0"
+version = "0.4.1"
 description = "Tiny, spec-first, serverless-first durable agent core"
 requires-python = ">=3.12"
 dependencies = [

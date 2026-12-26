@@ -367,12 +367,13 @@ class ExecBudget(IrisModel):
 
 
 class Usage(IrisModel):
-    """Token usage and optional upstream cost reported by OpenRouter."""
+    """Token usage, optional cost and optional cached input reported by the provider."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     cost: float | None = None
+    cached_tokens: int | None = None
 
 
 class FunctionCall(IrisModel):

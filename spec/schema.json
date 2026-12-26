@@ -4329,7 +4329,7 @@
       "type": "object"
     },
     "Usage": {
-      "description": "Token usage and optional upstream cost reported by OpenRouter.",
+      "description": "Token usage, optional cost and optional cached input reported by the provider.",
       "properties": {
         "prompt_tokens": {
           "default": 0,
@@ -4347,6 +4347,17 @@
           "anyOf": [
             {
               "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cached_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
             },
             {
               "type": "null"
