@@ -3,7 +3,7 @@
 This directory is the Python implementation of the language-agnostic iris spec in
 [`../../spec/`](../../spec/). Run every command below from `examples/iris-py/`.
 
-> **Status: beta, v0.4.0.** 1168 tests pass, including every conformance vector in `../../spec/conformance/`.
+> **Status: beta, v0.4.1.** 1168 tests pass, including every conformance vector in `../../spec/conformance/`.
 
 What iris is and why it is built this way: [the root README](../../README.md) and
 [DECISIONS.md](../../DECISIONS.md). This implementation uses Pydantic v2 models for

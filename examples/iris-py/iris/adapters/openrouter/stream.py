@@ -66,7 +66,7 @@ def _float_field(value: object) -> float | None:
 
 
 def parse_usage(raw: object) -> Usage | None:
-    """Parse an OpenRouter usage object including optional cost."""
+    """Parse an OpenRouter usage object including optional cost and cached input."""
     if not isinstance(raw, dict):
         return None
     usage_dict = cast("dict[str, object]", raw)
@@ -75,11 +75,18 @@ def parse_usage(raw: object) -> Usage | None:
     total_raw = usage_dict.get("total_tokens")
     total_tokens = prompt_tokens + completion_tokens if total_raw is None else _int_field(total_raw)
     cost = _float_field(usage_dict.get("cost"))
+    details = usage_dict.get("prompt_tokens_details")
+    cached = (
+        cast("dict[str, object]", details).get("cached_tokens")
+        if isinstance(details, dict)
+        else None
+    )
     return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         cost=cost,
+        cached_tokens=None if cached is None else _int_field(cached),
     )
 
 

@@ -7,8 +7,8 @@ inject `httpx.MockTransport`) or `IRIS_ALLOW_NETWORK=1` is set.
 Wire behavior:
   - request body is exactly `ChatRequest.model_dump(mode="json", exclude_none=True)`
     serialized with sorted keys and compact separators for stable prompt caches;
-  - optional `anthropic_cache=True` adds an ephemeral `cache_control` breakpoint to
-    the frozen system message for Anthropic/Claude models via OpenRouter;
+  - for Anthropic/Claude models, which cache only on request, the body also asks for
+    prompt caching of the whole history (`anthropic_cache=False` turns it off);
   - streaming SSE is aggregated into a `ChatResponse`, with `ModelTextDelta`
     events (and `ModelGenerationAborted` on mid-stream EOF/errors) returned in
     `ModelResult.events` or `ModelCallError.events`;
@@ -75,35 +75,8 @@ def _is_anthropic_model(model: str) -> bool:
 
 
 def _add_anthropic_cache_control(body: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of body with cache_control on the first system message."""
-    messages = body.get("messages")
-    if not isinstance(messages, list):
-        return body
-    message_list = cast("list[object]", messages)
-    updated_messages: list[object] = []
-    annotated = False
-    for raw_message in message_list:
-        if not annotated and isinstance(raw_message, dict):
-            message = cast("dict[str, object]", raw_message)
-            content = message.get("content")
-            if message.get("role") == "system" and isinstance(content, str) and content:
-                patched = dict(message)
-                patched["content"] = [
-                    {
-                        "type": "text",
-                        "text": content,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ]
-                updated_messages.append(patched)
-                annotated = True
-                continue
-        updated_messages.append(raw_message)
-    if not annotated:
-        return body
-    patched_body = dict(body)
-    patched_body["messages"] = updated_messages
-    return patched_body
+    """Return a copy of body that asks for caching up to its last message."""
+    return {**body, "cache_control": {"type": "ephemeral"}}
 
 
 def _encode_body(body: dict[str, Any]) -> bytes:
@@ -371,7 +344,7 @@ class OpenRouterClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_base_delay_s: float = DEFAULT_RETRY_BASE_DELAY_S,
         sleep: Callable[[float], None] | None = None,
-        anthropic_cache: bool = False,
+        anthropic_cache: bool = True,
         now: Callable[[], datetime] | None = None,
         commit_interval_s: float = DEFAULT_COMMIT_INTERVAL_S,
     ) -> None:

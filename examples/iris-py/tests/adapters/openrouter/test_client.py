@@ -501,45 +501,56 @@ def test_invalid_response_schema_is_rejected() -> None:
     assert "invalid OpenRouter response" in str(exc_info.value)
 
 
-def test_anthropic_cache_control_is_opt_in_and_model_scoped() -> None:
+def test_prompt_cache_is_asked_for_by_default_where_needed() -> None:
     server = MockOpenRouter([TextStep(text="a"), TextStep(text="b"), TextStep(text="c")])
-    cached_client = _client(server.transport(), anthropic_cache=True)
-    uncached_client = _client(server.transport(), anthropic_cache=False)
+    http = httpx.Client(transport=server.transport())
+    default_client = OpenRouterClient(http, api_key=API_KEY)
 
-    cached_client.complete(_request(model="anthropic/claude-sonnet-4.5"))
-    cached_client.complete(_request(model="openai/gpt-4o"))
-    uncached_client.complete(_request(model="anthropic/claude-sonnet-4.5"))
+    default_client.complete(_request(model="anthropic/claude-sonnet-4.5"))
+    default_client.complete(_request(model="openai/gpt-4o"))
+    _client(server.transport(), anthropic_cache=False).complete(_request())
 
-    anthropic_body = server.request_bodies[0]
-    messages = anthropic_body["messages"]
-    assert isinstance(messages, list)
-    system_message = cast("dict[str, object]", messages[0])
-    assert system_message["role"] == "system"
-    assert system_message["content"] == [
-        {
-            "type": "text",
-            "text": "You are iris.",
-            "cache_control": {"type": "ephemeral"},
-        }
+    claude, other, turned_off = server.request_bodies
+    assert claude["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in other
+    assert "cache_control" not in turned_off
+    assert claude["messages"] == other["messages"] == turned_off["messages"]
+
+
+def test_prompt_cache_keeps_earlier_messages_unchanged() -> None:
+    server = MockOpenRouter([TextStep(text="a"), TextStep(text="b")])
+    client = _client(server.transport(), anthropic_cache=True)
+    first = _request()
+    longer = [
+        *first.messages,
+        ChatMessage(role="assistant", content="a"),
+        ChatMessage(role="user", content="More"),
     ]
-    assert cast("dict[str, object]", messages[1])["content"] == "Hello"
 
-    openai_body = server.request_bodies[1]
-    openai_messages = cast("list[object]", openai_body["messages"])
-    assert cast("dict[str, object]", openai_messages[0])["content"] == "You are iris."
+    client.complete(first)
+    client.complete(_request(messages=longer))
 
-    uncached_body = server.request_bodies[2]
-    uncached_messages = cast("list[object]", uncached_body["messages"])
-    assert cast("dict[str, object]", uncached_messages[0])["content"] == "You are iris."
+    before, after = server.request_bodies
+    earlier = cast("list[object]", before["messages"])
+    assert cast("list[object]", after["messages"])[: len(earlier)] == earlier
+    assert after["tools"] == before["tools"]
 
 
-def test_anthropic_cache_does_not_mutate_request_model() -> None:
-    server = MockOpenRouter([TextStep(text="a")])
-    request = _request(model="anthropic/claude-sonnet-4.5")
-    result = _client(server.transport(), anthropic_cache=True).complete(request)
-    assert request.messages[0].content == "You are iris."
-    sent_messages = result.raw_request["messages"]
-    assert sent_messages[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+@pytest.mark.parametrize(
+    ("details", "expected"),
+    [({"cached_tokens": 2}, 2), ({"cached_tokens": 0}, 0), ({}, None), (None, None)],
+)
+def test_cached_input_is_reported_or_left_absent(
+    details: dict[str, int] | None, expected: int | None
+) -> None:
+    payload = _completion_payload("ok")
+    cast("dict[str, object]", payload["usage"])["prompt_tokens_details"] = details
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
+
+    usage = _client(transport).complete(_request()).response.usage
+
+    assert usage is not None
+    assert usage.cached_tokens == expected
 
 
 def test_real_transport_refused_unless_network_env_allows(
