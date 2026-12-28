@@ -25,6 +25,7 @@ script code (the VM is closed without resuming).
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
@@ -88,6 +89,10 @@ WORKER_GRACE_S = 2.0
 """Seconds past the duration limit before a silent Monty worker is killed."""
 
 _MIN_DOTTED_PARTS = 2
+
+_LISTED_NAME_CHARS = 128
+_LISTED_RESULT_CHARS = 500
+"""Caps on one tool call listed in the error of a pass stopped at the deadline."""
 
 _HOST_FUNCTION_PARAMS: dict[str, tuple[str, ...]] = {
     "tools.call": ("name", "args"),
@@ -448,12 +453,14 @@ class _DeadlineBridge:
     """Ends the pass when a host call comes back after the deadline (SPEC §3.3).
 
     Monty's duration limit counts only the script's own computing, and cannot be
-    lowered once the pass has started.
+    lowered once the pass has started. The error lists the tool calls that had returned, so
+    that the model checks before it repeats one. A returned call may have answered an error.
     """
 
     def __init__(self, bridge: HostBridge, expired: Callable[[], bool]) -> None:
         self._bridge = bridge
         self._expired = expired
+        self._returned: list[str] = []
 
     def call(self, fn_name: str, args: dict[str, object]) -> object:
         try:
@@ -463,12 +470,25 @@ class _DeadlineBridge:
         except Exception:
             self._check()
             raise
+        if fn_name == "tools.call":
+            shown = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+            if len(shown) > _LISTED_RESULT_CHARS:
+                shown = shown[:_LISTED_RESULT_CHARS] + "...[truncated]"
+            name = str(args.get("name"))[:_LISTED_NAME_CHARS]
+            self._returned.append(f"{name} -> {shown}")
         self._check()
         return result
 
     def _check(self) -> None:
-        if self._expired():
-            raise DeadlinePassedError
+        if not self._expired():
+            return
+        error = "deadline passed during a host call; the script was stopped"
+        if self._returned:
+            error += (
+                ". Tool calls that had returned, so check before you repeat one: "
+                f"{'; '.join(self._returned)}"
+            )
+        raise DeadlinePassedError(error)
 
 
 class MontySandboxSession:
@@ -554,11 +574,8 @@ class MontySandboxSession:
             return self._run_pass(self._pool, code, bridge, state_blob, output_buffer)
         except AbortPassError:
             raise
-        except DeadlinePassedError:
-            return Failed(
-                error="deadline passed during a host call; the script was stopped",
-                stdout=output_buffer.render(),
-            )
+        except DeadlinePassedError as exc:
+            return Failed(error=str(exc), stdout=output_buffer.render())
         except MontyCrashedError as exc:
             return Failed(error=_format_monty_error(exc), stdout=output_buffer.render())
         except MontyError as exc:

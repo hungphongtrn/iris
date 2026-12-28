@@ -78,3 +78,29 @@ def test_json_value_admits_the_depth_limit_and_rejects_cycles() -> None:
     cycle.append(cycle)
     with pytest.raises(ValueError, match="JSON"):
         json_value(cycle)
+
+
+class _Caller(_Output):
+    """A sandbox that hands `args` to one tools.call as they are."""
+
+    @override
+    def execute(
+        self, code: str, bridge: HostBridge, state_blob: bytes | None = None
+    ) -> SandboxResult:
+        del code, state_blob
+        answer = bridge.call("tools.call", {"name": "job", "args": self.output})
+        return Completed(output=answer, stdout="")
+
+
+def test_tool_argument_keys_that_are_not_strings_run_nothing() -> None:
+    harness = make_harness(
+        [chat_response(tool_calls=[execute_call("c1", "x")]), chat_response(content="done")],
+        sandbox=_Caller({1: "a", "1": "b"}),
+    )
+    harness.add_tool("job", lambda _args, _ctx: "ok")
+
+    harness.drive("s", UserMessage(principal=DEFAULT_PRINCIPAL, text="go"))
+
+    assert harness.call_counts == {}
+    record = harness.records_of("s", ExecuteResultRecord)[0]
+    assert json.loads(record.content)["output"]["code"] == "invalid_arguments"

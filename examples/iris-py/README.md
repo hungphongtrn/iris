@@ -3,7 +3,7 @@
 This directory is the Python implementation of the language-agnostic iris spec in
 [`../../spec/`](../../spec/). Run every command below from `examples/iris-py/`.
 
-> **Status: beta, v0.4.1.** 1326 tests pass, including every conformance vector in `../../spec/conformance/`.
+> **Status: beta, v0.4.1.** 1335 tests pass, including every conformance vector in `../../spec/conformance/`.
 
 What iris is and why it is built this way: [the root README](../../README.md) and
 [DECISIONS.md](../../DECISIONS.md). This implementation uses Pydantic v2 models for
@@ -177,7 +177,10 @@ it.
   or as long as `Retry-After` asks. Busy means no connection, HTTP 408, 409, 429 or 5xx, or such an error
   inside a 200 reply. A request that was sent and got no whole reply may be billed, so it is tried at
   most three times. A wrong key, an empty balance and any other 4xx fail at once. At the deadline the run
-  pauses and continues in the next invocation.
+  pauses and continues in the next invocation. Each such pause uses one of the turn's `restart_limit`
+  attempts (default 3), so a model that stays busy through three invocations fails the run. Call
+  `drive()` with a `deadline_at`: without one the lease lasts 300 s (SPEC §5.1), and a wait of
+  `busy_limit_s` plus a slow reply can outlast it.
 - **Prompt cache.** For Claude models the client marks two content blocks with `cache_control`: the system
   prompt and the last message before the reply. Everything before the marker stays the same from call to
   call. `anthropic_cache=False` turns it off.

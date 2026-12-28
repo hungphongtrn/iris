@@ -182,11 +182,11 @@ def test_a_reply_cut_with_nothing_to_show_is_asked_for_three_times() -> None:
     assert len(server.requests) == 3
 
 
-def test_a_stream_with_no_chunk_at_all_is_not_counted_as_billed() -> None:
-    text, server, _ = _complete(*[_sse()] * 5, TextStep(text="ok"))
+def test_a_stream_with_no_chunk_at_all_counts_as_billed() -> None:
+    error, server, _ = _fail(*[_sse()] * 5)
 
-    assert text == "ok"
-    assert len(server.requests) == 6
+    assert error.retryable is False
+    assert len(server.requests) == 3
 
 
 def test_the_wait_gives_up_at_the_limit_for_good() -> None:

@@ -191,6 +191,25 @@ def test_an_earlier_summary_is_kept_whole_and_the_system_prompt_left_out(
 
 
 @both
+def test_an_earlier_summary_over_half_of_the_room_is_cut_not_dropped(
+    summarize: Callable[[list[ChatMessage], int], tuple[str, list[ChatMessage]]],
+) -> None:
+    earlier = "FIRST-FACT\n" + "a fact. " * 2000 + "LAST-FACT"
+    transcript, _ = summarize(
+        [
+            ChatMessage(role="system", content=_HEADER + earlier),
+            *[ChatMessage(role="assistant", content="y" * 1000) for _ in range(20)],
+            ChatMessage(role="assistant", content="noted"),
+        ],
+        4000,
+    )
+    assert "FIRST-FACT" in transcript
+    assert "...[truncated]" in transcript
+    assert "LAST-FACT" in transcript
+    assert "noted" in transcript
+
+
+@both
 def test_unanswered_words_stay_user_messages(
     summarize: Callable[[list[ChatMessage], int], tuple[str, list[ChatMessage]]],
 ) -> None:

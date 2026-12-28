@@ -380,7 +380,7 @@ class JournalBridge(HostBridge):
             raise self.raised
         try:
             if fn_name == "tools.call":
-                answer = self._tool_call(args.get("name", ""), _mapping(args.get("args")))
+                answer = self._tool_call(args.get("name", ""), args.get("args", {}))
                 return canonical_order(answer)
             return self._discovery(fn_name, args)
         except BaseException as exc:
@@ -428,7 +428,7 @@ class JournalBridge(HostBridge):
 
     # ------------------------------------------------------------------ tools.call
 
-    def _tool_call(self, name: object, tool_args: dict[str, object]) -> object:
+    def _tool_call(self, name: object, tool_args: object) -> object:
         """Resolve or dispatch one tools.call according to its journaled state.
 
         Names and arguments come from sandboxed script code, so they are sanitized
@@ -449,6 +449,9 @@ class JournalBridge(HostBridge):
         records = self._records_for(step_key)
         if not isinstance(name, str):
             return self._invalid_arguments(step_key, tool_name, records, "name is not a string")
+        # Anything but an object counts as empty, so a parked call still matches.
+        if not isinstance(tool_args, dict):
+            tool_args = {}
         try:
             tool_args = cast("dict[str, object]", json_value(tool_args))
         except ValueError as exc:
@@ -1016,13 +1019,6 @@ def _spec_json(spec: object) -> object:
     if isinstance(spec, BaseModel):
         return spec.model_dump(mode="json")
     return spec
-
-
-def _mapping(value: object) -> dict[str, object]:
-    """Coerce a host-call argument to a string-keyed mapping."""
-    if isinstance(value, dict):
-        return {str(key): item for key, item in value.items()}
-    return {}
 
 
 __all__ = [

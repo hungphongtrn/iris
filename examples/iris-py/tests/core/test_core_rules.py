@@ -208,6 +208,17 @@ def test_a_refused_tool_name_replays_to_the_same_answer() -> None:
     }
 
 
+@pytest.mark.parametrize("args", [[1, 2], None])
+def test_tool_arguments_that_are_not_an_object_count_as_empty(args: object) -> None:
+    harness = _script(f"tools.call {json.dumps({'name': 'job', 'args': args})}")
+    seen: list[object] = []
+    harness.add_tool("job", lambda given, _ctx: seen.append(given) or "ok")
+
+    harness.drive("s", _user())
+
+    assert seen == [{}]
+
+
 @pytest.mark.parametrize(
     ("fn_name", "field"),
     [

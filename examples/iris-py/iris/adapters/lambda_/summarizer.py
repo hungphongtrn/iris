@@ -12,7 +12,7 @@ Two implementations keep compaction safe in every mode:
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast, override
 
@@ -36,11 +36,13 @@ DEFAULT_MAX_SUMMARY_CHARS = 24_000
 """Cap on a model-written summary."""
 
 DEFAULT_MAX_DIGEST_CHARS = 48_000
-"""Cap on the model-free summary: room to keep a whole model summary in half of it."""
+"""Cap on the model-free summary. An earlier summary takes at most half of it, about the
+length of a model summary."""
 
 _LINE_CHARS = 4000
 _SUMMARY_HEADER = "Summary of the earlier conversation"
 _LEFT_OUT = "[older lines left out]"
+_CUT = "...[truncated]"
 
 _SUMMARY_SYSTEM_PROMPT = (
     "You summarize an agent conversation so it can continue with less context. "
@@ -53,7 +55,7 @@ def _clip(text: str, limit: int) -> str:
     """Trim text to limit characters with an explicit marker."""
     if len(text) <= limit:
         return text
-    return text[:limit] + "...[truncated]"
+    return text[:limit] + _CUT
 
 
 def _newest_lines(message: ChatMessage) -> Iterator[str]:
@@ -94,19 +96,21 @@ def _earlier_summary(messages: list[ChatMessage]) -> str:
 def _transcript(messages: list[ChatMessage], waiting: int, max_chars: int) -> str:
     """Render the history before the last `waiting` messages within `max_chars`.
 
-    The newest lines are kept. An earlier summary stays whole unless it alone would
-    take more than half of the room. The walk stops once the room is full, so a
+    The newest lines are kept. An earlier summary is always kept, cut in the middle if it
+    would take more than half of the room. The walk stops once the room is full, so a
     compaction costs O(kept), not O(history).
     """
     earlier = _earlier_summary(messages)
-    whole = earlier if len(earlier) <= max_chars // 2 else ""
-    room = max_chars - len(whole)
+    half = max_chars // 2
+    if len(earlier) > half:
+        # Both ends: a model-free summary has its newest facts last.
+        kept = max(half - len(_CUT), 0) // 2
+        earlier = earlier[:kept] + _CUT + earlier[len(earlier) - kept :]
+    room = max_chars - len(earlier)
 
     def newest_first() -> Iterator[str]:
         for index in range(len(messages) - waiting - 1, -1, -1):
             yield from _newest_lines(messages[index])
-        if not whole:
-            yield from reversed(earlier.splitlines())
 
     lines: list[str] = []
     for line in newest_first():
@@ -117,8 +121,8 @@ def _transcript(messages: list[ChatMessage], waiting: int, max_chars: int) -> st
             break
         lines.append(line)
         room -= len(line) + 1
-    if whole:
-        lines.append(whole)
+    if earlier:
+        lines.append(earlier)
     lines.reverse()
     return "\n".join(lines)
 
@@ -174,7 +178,8 @@ class ModelSummarizer:
     model: ModelClient
     model_id: str
     max_chars: int = DEFAULT_MAX_SUMMARY_CHARS
-    fallback: DeterministicSummarizer = field(default_factory=DeterministicSummarizer)
+    fallback: DeterministicSummarizer | None = None
+    """Used when the model gives no summary; by default one with the same `max_chars`."""
     deadline_at: datetime | None = None
     """The invocation's deadline, when it has one."""
     now: Callable[[], datetime] = _utc_now
@@ -199,14 +204,15 @@ class ModelSummarizer:
                 ChatMessage(role="user", content=history or "(empty conversation)"),
             ],
         )
+        fallback = self.fallback or DeterministicSummarizer(self.max_chars)
         try:
             result = self._complete(request)
         except ModelCallError:
-            return self.fallback.summarize(messages)
+            return fallback.summarize(messages)
         choice = result.response.choices[0] if result.response.choices else None
         content = choice.message.content if choice is not None else None
         if content is None or content == "":
-            return self.fallback.summarize(messages)
+            return fallback.summarize(messages)
         return _summary_messages(_clip(content, self.max_chars), waiting)
 
 

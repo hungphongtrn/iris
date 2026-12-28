@@ -98,3 +98,11 @@ def test_the_summary_is_given_half_of_the_time_left() -> None:
     # The margin leaves 60 s: half for a summary, all of it for the run's own call.
     half, whole = (clock.now() + timedelta(seconds=seconds) for seconds in (30, 60))
     assert set(model.deadlines) == {half, whole}
+
+
+def test_the_fallback_keeps_to_the_configured_cap() -> None:
+    failing = MockModelClient([ModelCallError("model down", retryable=False)])
+    summarizer = ModelSummarizer(model=failing, model_id="mock/model", max_chars=4000)
+    history = [ChatMessage(role="assistant", content="x" * 3000) for _ in range(20)]
+    summary = summarizer.summarize(history)
+    assert len(summary[0].content or "") <= 4000

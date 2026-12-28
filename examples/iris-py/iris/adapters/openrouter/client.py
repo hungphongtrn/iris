@@ -682,9 +682,7 @@ class OpenRouterClient:
                 raw_response=accumulator.raw_response(),
                 events=accumulator.events_for_abort("stream_eof"),
             )
-            return _Failure(
-                error, busy=True, visible=_visible(accumulator), broke_off=accumulator.saw_chunk
-            )
+            return _Failure(error, busy=True, visible=_visible(accumulator), broke_off=True)
         return ModelResult(
             raw_request=body,
             raw_response=accumulator.raw_response(),

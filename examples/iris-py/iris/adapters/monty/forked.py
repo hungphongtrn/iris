@@ -136,8 +136,8 @@ def _answer(bridge: HostBridge, fn_name: str, args: dict[str, object]) -> tuple[
         return "park", exc.pending_call
     except AbortPassError as exc:
         return "abort", (exc.reason, exc.payload)
-    except DeadlinePassedError:
-        return "deadline", None
+    except DeadlinePassedError as exc:
+        return "deadline", str(exc)
     except Exception as exc:  # noqa: BLE001  # delivered to script code by the helper
         if type(exc).__module__ == builtins.__name__:
             return "raise", exc
@@ -159,7 +159,7 @@ class _PipeBridge:
         if kind == "abort":
             raise AbortPassError(*payload)
         if kind == "deadline":
-            raise DeadlinePassedError
+            raise DeadlinePassedError(payload)
         if kind == "raise":
             raise payload
         return payload

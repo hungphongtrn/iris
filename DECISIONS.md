@@ -475,6 +475,8 @@ Accepted on purpose; each is fixed only if a real trace shows it.
 
 - **Compaction inside `drive()` holds the lease** while the summarizer runs, so with a model
   summarizer the session is busy for that call. External compactors summarize off-lease (§5.8).
+  An interrupt is seen only after that call, which may wait for a busy model for up to half of the
+  time left.
 - **An interrupt waits for a tool call under way.** The call completes and is journaled first.
 - **The cost of an interrupted model call is not recorded.** The call ends before its usage is known;
   the run is over, so no budget check depends on it.
