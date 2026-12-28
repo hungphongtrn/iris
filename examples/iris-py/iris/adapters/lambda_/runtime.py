@@ -513,7 +513,8 @@ def _build_model(env: Mapping[str, str], agent_package: str) -> ModelClient:
         if not api_key:
             msg = "IRIS_OPENROUTER_API_KEY is required when IRIS_MODEL_MODE=openrouter"
             raise ValueError(msg)
-        http = httpx.Client()
+        # httpx gives a read 5 s by default; a model may think far longer before its first byte.
+        http = httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0))
         return OpenRouterClient(http, api_key=api_key, base_url=base_url)
     msg = f"unsupported IRIS_MODEL_MODE: {mode!r} (expected mock or openrouter)"
     raise ValueError(msg)

@@ -29,6 +29,8 @@ from iris.core.loop import TokenThresholdPolicy
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import httpx
+
 
 def test_dsn_from_secret_builds_encoded_dsn() -> None:
     secret = json.dumps(
@@ -236,3 +238,26 @@ def test_get_runtime_singleton_and_reset(monkeypatch: pytest.MonkeyPatch, tmp_pa
         assert third is not first
     finally:
         runtime_module.reset_runtime()
+
+
+def test_the_live_model_client_gives_a_model_time_to_think(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    built: list[httpx.Client] = []
+
+    def client(http: httpx.Client, **_: object) -> object:
+        built.append(http)
+        return object()
+
+    monkeypatch.setattr(runtime_module, "OpenRouterClient", client)
+    build_runtime(
+        {
+            "IRIS_PG_DSN": "postgresql://iris:iris@127.0.0.1:1/iris",
+            "IRIS_MODEL_MODE": "openrouter",
+            "IRIS_OPENROUTER_API_KEY": "sk-test",
+            "IRIS_ARTIFACT_DIR": str(tmp_path / "artifacts"),
+            "IRIS_COMPACT_ENABLED": "0",
+        }
+    )
+
+    assert (built[0].timeout.connect, built[0].timeout.read) == (10.0, 300.0)

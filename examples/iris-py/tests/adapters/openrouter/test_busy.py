@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import itertools
 import json
+import traceback
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import httpx
 import pytest
@@ -34,6 +35,8 @@ from iris.core.types import (
 from tests.support import DEFAULT_PRINCIPAL, make_harness
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from iris.adapters.openrouter.mock_server import MockScriptItem
 
 START = datetime(2026, 12, 23, tzinfo=UTC)
@@ -282,3 +285,90 @@ def test_a_busy_model_at_the_deadline_pauses_the_run_instead_of_failing_it() -> 
     healthy = True
     outcome = drive("s1", ResumeDelay(wake_id=parked.wake_id), deps, deadline_at=window())
     assert isinstance(outcome, TurnDone), outcome
+
+
+def _raising(
+    kind: type[httpx.TransportError], message: str = "boom"
+) -> tuple[list[httpx.Request], httpx.MockTransport]:
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        raise kind(message, request=request)
+
+    return seen, httpx.MockTransport(answer)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError],
+)
+def test_a_request_that_was_sent_and_lost_is_tried_three_times(
+    kind: type[httpx.TransportError],
+) -> None:
+    seen, transport = _raising(kind)
+
+    with pytest.raises(ModelCallError) as raised:
+        _client(transport, _Time()).complete(_REQUEST)
+
+    assert len(seen) == 3
+    assert raised.value.retryable is False
+
+
+class _LostBody(httpx.SyncByteStream):
+    @override
+    def __iter__(self) -> Iterator[bytes]:
+        msg = "boom"
+        raise httpx.ReadError(msg)
+
+
+def test_a_refusal_whose_body_is_lost_is_tried_three_times() -> None:
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(529, stream=_LostBody())
+
+    with pytest.raises(ModelCallError):
+        _client(httpx.MockTransport(answer), _Time()).complete(_REQUEST)
+
+    assert len(seen) == 3
+
+
+@pytest.mark.parametrize("kind", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_a_request_that_never_left_is_waited_for_up_to_the_limit(
+    kind: type[httpx.TransportError],
+) -> None:
+    seen, transport = _raising(kind)
+
+    with pytest.raises(ModelCallError):
+        _client(transport, _Time()).complete(_REQUEST)
+
+    assert len(seen) > 3
+
+
+@pytest.mark.parametrize("kind", [httpx.UnsupportedProtocol, httpx.LocalProtocolError])
+def test_a_fault_in_our_own_request_fails_at_once_and_quotes_no_header(
+    kind: type[httpx.TransportError],
+) -> None:
+    seen, transport = _raising(kind, "Illegal header value b'Bearer sk-secret\\n'")
+    time = _Time()
+
+    with pytest.raises(ModelCallError) as raised:
+        _client(transport, time).complete(_REQUEST)
+
+    assert (len(seen), time.sleeps, raised.value.retryable) == (1, [], False)
+    assert "sk-secret" not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_key_no_header_can_carry_fails_as_a_model_error() -> None:
+    server, time = MockOpenRouter([TextStep(text="unused")]), _Time()
+    client = OpenRouterClient(
+        httpx.Client(transport=server.transport()), api_key="sk-sécret", sleep=time.sleep
+    )
+
+    with pytest.raises(ModelCallError) as raised:
+        client.complete(_REQUEST)
+
+    assert raised.value.retryable is False
+    assert "é" not in "".join(traceback.format_exception(raised.value))

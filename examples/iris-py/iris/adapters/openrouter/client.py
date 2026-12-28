@@ -16,8 +16,10 @@ Wire behavior:
     non-streamed reply;
   - a busy service (no connection, 408/409/429/5xx, such an error inside a 200 reply, a
     reply that broke off) is waited for with the same request, for `busy_limit_s` from the
-    first failure; giving up then is not retryable. Nothing is asked again once text or a
-    tool call has arrived;
+    first failure; giving up then is not retryable. A request that was sent and lost may be
+    billed, so it is tried at most three times. Nothing is asked again once text or a tool
+    call has arrived;
+  - a request that cannot be sent as it is (bad URL or header) fails at once;
   - with a `deadline_at`, the whole call (every attempt, every read and every backoff
     sleep) ends before it: a wait that would pass it ends there, still retryable;
   - `on_text` receives a streamed reply's text as it arrives (the first piece at once,
@@ -79,6 +81,10 @@ DEFAULT_COMMIT_INTERVAL_S = 0.2
 _POLL_S = 0.1
 _CANCEL_POLL_S = 0.5
 _HTTP_CLIENT_ERROR = 400
+# Only these say the request cannot have reached the service, so nothing is billed.
+_NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+# Our own request is at fault, so waiting cannot mend it.
+_UNSENDABLE = (httpx.UnsupportedProtocol, httpx.LocalProtocolError, httpx.InvalidURL, UnicodeError)
 
 
 def _is_anthropic_model(model: str) -> bool:
@@ -338,7 +344,7 @@ class _Failure:
     visible: bool = False
     """Text or a tool call had arrived, so it is never asked for again."""
     broke_off: bool = False
-    """The reply began and was cut: it may be billed."""
+    """The request was sent and its reply lost or cut: it may be billed."""
     cause: BaseException | None = None
 
 
@@ -351,8 +357,13 @@ def _failure_of(
 ) -> _Failure | None:
     """The failure an exchange ended in, if its transport or HTTP status says so."""
     failure = reply.failure
+    if isinstance(failure, _UNSENDABLE):
+        # Its message may quote a header, so neither it nor the exception goes on.
+        msg = f"OpenRouter request could not be sent ({type(failure).__name__})"
+        return _Failure(ModelCallError(msg, raw_request=body, retryable=False))
     if failure is not None and not isinstance(failure, httpx.TransportError):
         raise failure
+    sent = failure is not None and not isinstance(failure, _NEVER_SENT)
     if reply.status >= _HTTP_CLIENT_ERROR:
         raw_error = _parse_json_bytes(reply.content, reply.status)
         busy = is_retryable_status(reply.status) and not is_empty_balance(raw_error.get("error"))
@@ -362,7 +373,7 @@ def _failure_of(
             raw_response=raw_error,
             retryable=busy,
         )
-        return _Failure(error, busy=busy, cause=failure)
+        return _Failure(error, busy=busy, broke_off=sent, cause=failure)
     if failure is None:
         return None
     if accumulator is not None and reply.status:
@@ -377,11 +388,11 @@ def _failure_of(
             error,
             busy=True,
             visible=_visible(accumulator),
-            broke_off=accumulator.saw_chunk,
+            broke_off=sent,
             cause=failure,
         )
     error = ModelCallError(f"OpenRouter transport error: {failure}", raw_request=body)
-    return _Failure(error, busy=True, broke_off=reply.status > 0, cause=failure)
+    return _Failure(error, busy=True, broke_off=sent, cause=failure)
 
 
 def _asked_delay_s(headers: httpx.Headers | None, now: datetime) -> float | None:
