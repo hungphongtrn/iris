@@ -89,3 +89,7 @@ over Durable Streams with an adapter; iris includes none and does not claim comp
 | Directory | Language | Stack | Status |
 |---|---|---|---|
 | [`examples/iris-py/`](examples/iris-py/) | Python 3.12 | Pydantic, Monty sandbox, Postgres, AWS Lambda, OpenRouter | reference, v0.5.0 |
+
+## License
+
+The spec and the implementations are under the [MIT License](LICENSE).

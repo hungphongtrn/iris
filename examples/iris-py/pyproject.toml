@@ -10,6 +10,7 @@ name = "iris"
 version = "0.5.0"
 description = "Tiny, spec-first, serverless-first durable agent core"
 requires-python = ">=3.12"
+license = "MIT"
 dependencies = [
     "pydantic>=2.7",
     "pydantic-monty",
