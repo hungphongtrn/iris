@@ -93,7 +93,10 @@ def sanitize_mark(value: object) -> SanitizeMark:
     """
     if not _is_unsafe(value):
         return SanitizeMark()
-    text = json.dumps(value, ensure_ascii=True, sort_keys=True, default=repr)
+    try:
+        text = json.dumps(value, ensure_ascii=True, sort_keys=True, default=repr)
+    except Exception:  # noqa: BLE001  # keys of mixed types, a cycle: the mark goes without digest
+        return SanitizeMark(sanitized=True)
     return SanitizeMark(sanitized=True, raw_sha256=hashlib.sha256(text.encode("ascii")).hexdigest())
 
 
@@ -195,6 +198,22 @@ def json_value(value: object) -> object:
     return clean
 
 
+def canonical_order(value: object) -> object:
+    """A copy of a JSON value as every store hands it back to a replay.
+
+    Stores keep neither the order of object keys nor the sign of zero, so both are
+    fixed here: keys by UTF-16 code units (§4 rule 1), and -0.0 as 0.0.
+    """
+    if isinstance(value, dict):
+        mapping = cast("dict[str, object]", value)
+        return {key: canonical_order(mapping[key]) for key in sorted(mapping, key=_utf16_order)}
+    if isinstance(value, list):
+        return [canonical_order(item) for item in cast("list[object]", value)]
+    if isinstance(value, float) and value == 0:
+        return 0.0
+    return value
+
+
 def _non_json_part(value: object) -> str | None:
     """Describe the first part of `value` that is not JSON, as "<what> at <path>"."""
     stack: list[tuple[object, str, int]] = [(value, "$", 1)]
@@ -209,10 +228,10 @@ def _non_json_part(value: object) -> str | None:
                 return f"non-finite float at {path}"
             continue
         if isinstance(item, dict):
-            children = [
-                (child, f"{path}.{sanitize_text(str(key))}")
-                for key, child in cast("dict[Any, Any]", item).items()
-            ]
+            mapping = cast("dict[Any, Any]", item)
+            if any(not isinstance(key, str) for key in mapping):
+                return f"key that is not a string at {path}"
+            children = [(child, f"{path}.{sanitize_text(key)}") for key, child in mapping.items()]
         elif isinstance(item, (list, tuple)):
             children = [(child, f"{path}[{i}]") for i, child in enumerate(cast("list[Any]", item))]
         else:

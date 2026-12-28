@@ -15,6 +15,7 @@ from iris.adapters.memory import (
     chat_response,
     execute_call,
 )
+from iris.core.canonical import sanitize_mark
 from iris.core.types import (
     ApprovalDecision,
     ExecBudget,
@@ -256,3 +257,31 @@ def test_only_a_json_boolean_decides_an_approval(approved: object) -> None:
         ApprovalDecision.model_validate_json(json.dumps(decision))
     with pytest.raises(ValidationError):
         ApprovalDecision.model_validate(decision)
+
+
+@pytest.mark.parametrize("value", [{1: "a", "1": "b"}, {1: "\x00", "a": 1}, [{None: 1}]])
+def test_a_result_with_a_key_that_is_not_a_string_is_no_result(value: object) -> None:
+    harness = _script('tools.call {"name": "job", "args": {}}')
+    harness.add_tool("job", lambda _args, _ctx: value, replay="safe")
+
+    assert isinstance(harness.drive("s", _user()), TurnDone)
+
+    [completed] = harness.records_of("s", StepCompleted)
+    assert isinstance(completed.result, dict)
+    assert completed.result["code"] == "invalid_result"
+
+
+def test_an_unsafe_result_with_mixed_keys_is_unconfirmed_and_does_not_raise() -> None:
+    harness = _script('tools.call {"name": "job", "args": {}}')
+    harness.add_tool("job", lambda _args, _ctx: {1: "\x00", "a": 1})
+
+    assert isinstance(harness.drive("s", _user()), TurnDone)
+
+    assert harness.records_of("s", ExecuteResultRecord)[0].status == "unconfirmed"
+
+
+@pytest.mark.parametrize(
+    "value", [{1: "\x00", "a": 1}, {(1, 2): "\x00"}, {"a": {"\x00", 1}, 2: "\x00"}]
+)
+def test_marking_unsafe_text_never_raises(value: object) -> None:
+    assert sanitize_mark(value).sanitized

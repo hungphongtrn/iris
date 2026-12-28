@@ -28,6 +28,7 @@ from iris.core.canonical import (
     SanitizeMark,
     args_hash,
     canonical_json,
+    canonical_order,
     json_value,
     sanitize_mark,
     sanitize_text,
@@ -379,7 +380,8 @@ class JournalBridge(HostBridge):
             raise self.raised
         try:
             if fn_name == "tools.call":
-                return self._tool_call(args.get("name", ""), _mapping(args.get("args")))
+                answer = self._tool_call(args.get("name", ""), _mapping(args.get("args")))
+                return canonical_order(answer)
             return self._discovery(fn_name, args)
         except BaseException as exc:
             self.raised = exc

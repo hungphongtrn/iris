@@ -9797,6 +9797,72 @@
           ]
         }
       ]
+    },
+    {
+      "name": "an_approved_call_with_a_large_double_runs_once",
+      "description": "A store that writes JSON numbers as decimals must still hand a double back as a double: an approval-gated call with the argument 1e21 matches its parked record and runs once after approval (SPEC 4 rule 3, 5.5).",
+      "tools": [
+        {
+          "name": "guarded",
+          "approval": "required",
+          "behaviour": {
+            "type": "echo"
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"guarded\", \"args\": {\"n\": 1e21}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true,
+            "approver_scopes": [
+              "sap:approve"
+            ]
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "guarded": 1
+          },
+          "expect_execute_statuses": [
+            "ok"
+          ],
+          "expect_step_result": {
+            "echo": {
+              "n": 1e+21
+            },
+            "correlation_id": "run-1.t0.c0"
+          }
+        }
+      ]
     }
   ]
 }
