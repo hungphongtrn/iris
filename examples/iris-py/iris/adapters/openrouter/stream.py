@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
@@ -22,47 +23,67 @@ if TYPE_CHECKING:
 
     from iris.core.types import ModelEvent
 
-_HTTP_TOO_MANY_REQUESTS = 429
+_BUSY_STATUSES = frozenset({408, 409, 429})
 _HTTP_SERVER_ERROR = 500
 _HTTP_SERVER_ERROR_MAX = 600
+_BUSY_CODES = frozenset(
+    {
+        "overloaded_error",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "server_error",
+        "api_error",
+        "timeout_error",
+    }
+)
+_EMPTY_BALANCE = frozenset({"insufficient_quota", "billing_error"})
 
 
 def is_retryable_status(status_code: int) -> bool:
-    """Return True for HTTP 429 and 5xx responses."""
-    return (
-        status_code == _HTTP_TOO_MANY_REQUESTS
-        or _HTTP_SERVER_ERROR <= status_code < _HTTP_SERVER_ERROR_MAX
+    """Return True for HTTP 408, 409, 429 and 5xx responses."""
+    return status_code in _BUSY_STATUSES or (
+        _HTTP_SERVER_ERROR <= status_code < _HTTP_SERVER_ERROR_MAX
     )
 
 
-def _int_field(value: object, default: int = 0) -> int:
-    """Coerce a usage integer field defensively."""
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return default
-    return default
+def is_empty_balance(error: object) -> bool:
+    """True when the account has no money left, which waiting does not mend (even as 429)."""
+    if not isinstance(error, dict):
+        return False
+    error_dict = cast("dict[str, object]", error)
+    return any(str(error_dict.get(key)) in _EMPTY_BALANCE for key in ("code", "type"))
+
+
+def _count(value: object) -> int | None:
+    """Read a token count; None when it is not a finite number of zero or more."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        count = int(value)
+    except (ValueError, OverflowError):
+        return None
+    return count if count >= 0 else None
 
 
 def _float_field(value: object) -> float | None:
-    """Coerce an optional usage cost field to float."""
-    if isinstance(value, bool):
+    """Coerce an optional usage cost field to a finite float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _cost(usage: dict[str, object]) -> float | None:
+    """What the call cost: with the customer's own provider key, the router's fee and theirs."""
+    cost = _float_field(usage.get("cost"))
+    details = usage.get("cost_details")
+    if usage.get("is_byok") is not True or not isinstance(details, dict):
+        return cost
+    upstream = _float_field(cast("dict[str, object]", details).get("upstream_inference_cost"))
+    return cost if upstream is None else (cost or 0.0) + upstream
 
 
 def parse_usage(raw: object) -> Usage | None:
@@ -70,11 +91,12 @@ def parse_usage(raw: object) -> Usage | None:
     if not isinstance(raw, dict):
         return None
     usage_dict = cast("dict[str, object]", raw)
-    prompt_tokens = _int_field(usage_dict.get("prompt_tokens"))
-    completion_tokens = _int_field(usage_dict.get("completion_tokens"))
+    prompt_tokens = _count(usage_dict.get("prompt_tokens")) or 0
+    completion_tokens = _count(usage_dict.get("completion_tokens")) or 0
     total_raw = usage_dict.get("total_tokens")
-    total_tokens = prompt_tokens + completion_tokens if total_raw is None else _int_field(total_raw)
-    cost = _float_field(usage_dict.get("cost"))
+    total_tokens = (
+        prompt_tokens + completion_tokens if total_raw is None else _count(total_raw) or 0
+    )
     details = usage_dict.get("prompt_tokens_details")
     cached = (
         cast("dict[str, object]", details).get("cached_tokens")
@@ -85,25 +107,36 @@ def parse_usage(raw: object) -> Usage | None:
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
-        cost=cost,
-        cached_tokens=None if cached is None else _int_field(cached),
+        cost=_cost(usage_dict),
+        cached_tokens=_count(cached),
     )
 
 
-def _stream_error_retryable(error: object) -> bool:
-    """Decide whether an in-stream OpenRouter error is retryable."""
+def reply_text(message: dict[str, object]) -> object:
+    """A message's or delta's content; a refusal is the reply when there is none."""
+    content = message.get("content")
+    refusal = message.get("refusal")
+    return refusal if not content and isinstance(refusal, str) else content
+
+
+def classify_error(error: object) -> tuple[bool, bool]:
+    """Read an error reported inside a 200 reply as (retryable, worth waiting for)."""
+    if is_empty_balance(error):
+        return False, False
     if isinstance(error, dict):
-        error_dict = cast("dict[str, object]", error)
-        code = error_dict.get("code")
-        if isinstance(code, int) and not isinstance(code, bool):
-            return is_retryable_status(code)
+        code = cast("dict[str, object]", error).get("code")
         if isinstance(code, str):
+            lowered = code.lower()
+            if lowered in _BUSY_CODES:
+                return True, True
             try:
-                return is_retryable_status(int(code))
+                code = int(code)
             except ValueError:
-                lowered = code.lower()
-                return not lowered.startswith(("invalid", "auth", "permission", "not_found"))
-    return True
+                return not lowered.startswith(("invalid", "auth", "permission", "not_found")), False
+        if isinstance(code, int) and not isinstance(code, bool):
+            busy = is_retryable_status(code)
+            return busy, busy
+    return True, False
 
 
 def _stream_error_message(error: object) -> str:
@@ -146,6 +179,7 @@ class StreamAccumulator:
         self.error_message: str | None = None
         self.error_payload: object = None
         self.error_retryable = True
+        self.error_busy = False
 
     def process_line(self, raw_line: str) -> None:
         """Process one SSE line from the upstream response."""
@@ -173,19 +207,19 @@ class StreamAccumulator:
         chunk = cast("dict[str, object]", parsed)
         if "error" in chunk:
             error = chunk.get("error")
-            self._set_error(
-                _stream_error_message(error),
-                error,
-                retryable=_stream_error_retryable(error),
-            )
+            retryable, busy = classify_error(error)
+            self._set_error(_stream_error_message(error), error, retryable=retryable, busy=busy)
             return
         self._apply_chunk(chunk)
 
-    def _set_error(self, message: str, payload: object, *, retryable: bool) -> None:
+    def _set_error(
+        self, message: str, payload: object, *, retryable: bool, busy: bool = False
+    ) -> None:
         """Record an in-stream error and stop consuming chunks."""
         self.error_message = message
         self.error_payload = payload
         self.error_retryable = retryable
+        self.error_busy = busy
 
     def _apply_chunk(self, chunk: dict[str, object]) -> None:
         """Apply one parsed OpenRouter chat.completion.chunk object."""
@@ -219,7 +253,7 @@ class StreamAccumulator:
 
     def _apply_delta(self, delta: dict[str, object]) -> None:
         """Apply assistant text/tool-call fragments from a delta object."""
-        content = delta.get("content")
+        content = reply_text(delta)
         if isinstance(content, str) and content:
             self.text_parts.append(content)
             self.events.append(ModelTextDelta(text=content))

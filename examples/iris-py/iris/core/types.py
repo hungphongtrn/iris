@@ -21,6 +21,7 @@ from pydantic import (
     Field,
     ModelWrapValidatorHandler,
     PrivateAttr,
+    StrictBool,
     TypeAdapter,
     model_validator,
 )
@@ -544,7 +545,7 @@ class ApprovalDecision(MarkedInput):
 
     type: Literal["approval.decision"] = "approval.decision"
     call_id: SafeStr
-    approved: bool
+    approved: StrictBool
     approver: Principal
     reason: SanitizedStr | None = None
 
@@ -667,7 +668,7 @@ class NoOp(TaggedModel):
 
 
 class SessionCreated(JournalRecordBase):
-    """First record of a session: freezes identity, initial manifest and system prompt."""
+    """First record of a session: identity, first manifest and first system prompt."""
 
     type: Literal["session.created"] = "session.created"
     session_id: SafeStr
@@ -691,12 +692,13 @@ class UserMessageRecord(Sanitizing, JournalRecordBase):
 
 
 class RuntimeUpdate(JournalRecordBase):
-    """Append-only manifest change announcement rendered as a cache-safe delta."""
+    """Append-only change: a manifest delta, and the new system prompt when it changed."""
 
     type: Literal["runtime.update"] = "runtime.update"
     diff: ManifestDiff
     announced_manifest: Manifest
     rendered_text: SafeStr
+    system_prompt: SafeStr | None = None
 
 
 class LlmRequest(JournalRecordBase):

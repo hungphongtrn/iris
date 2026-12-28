@@ -2344,7 +2344,7 @@
       "type": "object"
     },
     "RuntimeUpdate": {
-      "description": "Append-only manifest change announcement rendered as a cache-safe delta.",
+      "description": "Append-only change: a manifest delta, and the new system prompt when it changed.",
       "properties": {
         "v": {
           "const": 1,
@@ -2400,6 +2400,18 @@
         "rendered_text": {
           "pattern": "^[^\\u0000]*$",
           "type": "string"
+        },
+        "system_prompt": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\u0000]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2526,7 +2538,7 @@
       ]
     },
     "SessionCreated": {
-      "description": "First record of a session: freezes identity, initial manifest and system prompt.",
+      "description": "First record of a session: identity, first manifest and first system prompt.",
       "properties": {
         "v": {
           "const": 1,

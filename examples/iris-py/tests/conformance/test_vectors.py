@@ -108,6 +108,7 @@ VECTOR_KEYS = frozenset(
         "expect_final_record_types",
         "inline_limit_bytes",
         "max_snapshot_bytes",
+        "frozen_system_prompt",
     }
 )
 STEP_KEYS = frozenset(
@@ -479,6 +480,7 @@ def _build_harness(vector: dict[str, Any]) -> Harness:
     )
     harness.inline_limit_bytes = vector.get("inline_limit_bytes", harness.inline_limit_bytes)
     harness.max_snapshot_bytes = vector.get("max_snapshot_bytes")
+    harness.frozen_system_prompt = vector.get("frozen_system_prompt", False)
     if vector.get("deadline_after_s") is not None:
         harness.deadline_at = harness.clock.now() + timedelta(seconds=vector["deadline_after_s"])
     for tool in vector.get("tools", []):

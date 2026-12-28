@@ -171,7 +171,7 @@ def test_compaction_policy_stops_once_the_threshold_is_reached() -> None:
 
 def test_compaction_summarizer_does_not_walk_the_whole_history() -> None:
     messages = _CountingMessages(
-        [ChatMessage(role="user", content="y" * 100) for _ in range(100_000)]
+        [ChatMessage(role="assistant", content="y" * 100) for _ in range(100_000)]
     )
     summary = DeterministicSummarizer().summarize(cast("list[ChatMessage]", messages))
     assert len(summary) == 1

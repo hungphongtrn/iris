@@ -8,6 +8,7 @@ Environment variables:
   - IRIS_SCHEDULER_MODE=recording|eventbridge and IRIS_EB_TARGET_ARN/ROLE_ARN/SCHEDULE_GROUP/DLQ_ARN
   - IRIS_APPROVAL_TTL_S, IRIS_DEADLINE_MARGIN_MS, IRIS_MAX_CLOCK_SKEW_MS
   - IRIS_AUDIT_LLM_REQUESTS (default off): store each full LLM request as an artifact
+  - IRIS_FROZEN_SYSTEM_PROMPT (default off): never take up a changed system prompt
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import quote
@@ -36,7 +37,9 @@ from iris.adapters.lambda_.scheduler import (
     RecordingScheduler,
 )
 from iris.adapters.lambda_.summarizer import (
+    DEFAULT_MAX_DIGEST_CHARS,
     DEFAULT_MAX_SUMMARY_CHARS,
+    BetweenRunsPolicy,
     DeterministicSummarizer,
     ModelSummarizer,
 )
@@ -50,7 +53,6 @@ from iris.core.loop import (
     CompactionPolicy,
     DriveDeps,
     ModelConfig,
-    TokenThresholdPolicy,
 )
 from iris.core.types import ExecBudget
 
@@ -87,8 +89,12 @@ DEFAULT_MAX_CLOCK_SKEW_MS = 2000
 LEASE_SLACK_S = 1.0
 """Time the lease outlives Lambda's hard kill, on top of the clock skew."""
 
-DEFAULT_COMPACT_TOKEN_THRESHOLD = 2000
-"""Projected-token threshold for the default compaction policy (~8k characters)."""
+DEFAULT_COMPACT_TOKEN_THRESHOLD = 48_000
+"""Projected-token threshold for the default compaction policy.
+
+High on purpose: every compaction changes the start of the request and so throws the
+provider's prompt cache away, and many models cache nothing below a few thousand tokens.
+"""
 
 DEFAULT_RETRY_AFTER_MS = 1000
 """Retry-After hint returned with a retryable 409/503 response."""
@@ -259,6 +265,7 @@ class Runtime:
     trust_body_principal: bool = False
     retry_after_ms: int = DEFAULT_RETRY_AFTER_MS
     audit_requests: bool = False
+    frozen_system_prompt: bool = False
 
     def close(self) -> None:
         """Release host resources (the warm Postgres connection) when available."""
@@ -274,8 +281,11 @@ class Runtime:
         """
         return (self.deadline_margin_ms + self.max_clock_skew_ms) / 1000.0 + LEASE_SLACK_S
 
-    def drive_deps(self) -> DriveDeps:
+    def drive_deps(self, deadline_at: datetime | None = None) -> DriveDeps:
         """Build DriveDeps for one drive() call from this runtime."""
+        summarizer = self.summarizer
+        if isinstance(summarizer, ModelSummarizer):
+            summarizer = replace(summarizer, deadline_at=deadline_at, now=self.clock.now)
         return DriveDeps(
             journal=self.journal,
             sandbox=self.sandbox,
@@ -285,8 +295,9 @@ class Runtime:
             clock=self.clock,
             ids=self.ids,
             scheduler=self.scheduler,
-            summarizer=self.summarizer,
+            summarizer=summarizer,
             system_prompt=self.system_prompt,
+            frozen_system_prompt=self.frozen_system_prompt,
             model_config=self.model_config,
             approval_ttl_s=self.approval_ttl_s,
             compaction_policy=self.compaction_policy,
@@ -503,15 +514,16 @@ def _build_model(env: Mapping[str, str], agent_package: str) -> ModelClient:
             http,
             api_key=env.get("IRIS_OPENROUTER_API_KEY", "sk-mock"),
             base_url=base_url,
-            max_retries=0,
+            busy_limit_s=0,
         )
     if mode in {"openrouter", "live"}:
         api_key = env.get("IRIS_OPENROUTER_API_KEY", "").strip()
         if not api_key:
             msg = "IRIS_OPENROUTER_API_KEY is required when IRIS_MODEL_MODE=openrouter"
             raise ValueError(msg)
-        http = httpx.Client()
-        return OpenRouterClient(http, api_key=api_key, base_url=base_url, max_retries=2)
+        # httpx gives a read 5 s by default; a model may think far longer before its first byte.
+        http = httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0))
+        return OpenRouterClient(http, api_key=api_key, base_url=base_url)
     msg = f"unsupported IRIS_MODEL_MODE: {mode!r} (expected mock or openrouter)"
     raise ValueError(msg)
 
@@ -530,11 +542,12 @@ def _build_compaction(
     if threshold <= 0:
         msg = "IRIS_COMPACT_TOKEN_THRESHOLD must be positive"
         raise ValueError(msg)
-    max_chars = _int_env(env, "IRIS_COMPACT_MAX_SUMMARY_CHARS", DEFAULT_MAX_SUMMARY_CHARS)
+    default_chars = DEFAULT_MAX_DIGEST_CHARS if model_mode == "mock" else DEFAULT_MAX_SUMMARY_CHARS
+    max_chars = _int_env(env, "IRIS_COMPACT_MAX_SUMMARY_CHARS", default_chars)
     if max_chars <= 0:
         msg = "IRIS_COMPACT_MAX_SUMMARY_CHARS must be positive"
         raise ValueError(msg)
-    policy = cast("CompactionPolicy", TokenThresholdPolicy(threshold=threshold))
+    policy = cast("CompactionPolicy", BetweenRunsPolicy(threshold=threshold))
     summarizer: Summarizer
     if model_mode == "mock":
         summarizer = DeterministicSummarizer(max_chars=max_chars)
@@ -610,6 +623,7 @@ def build_runtime(env: Mapping[str, str] | None = None) -> Runtime:
         principal_resolver=RequestContextPrincipalResolver.from_env(cfg),
         trust_body_principal=_bool_env(cfg, "IRIS_TRUST_BODY_PRINCIPAL", default=False),
         audit_requests=_bool_env(cfg, "IRIS_AUDIT_LLM_REQUESTS", default=False),
+        frozen_system_prompt=_bool_env(cfg, "IRIS_FROZEN_SYSTEM_PROMPT", default=False),
         retry_after_ms=retry_after_ms,
     )
 

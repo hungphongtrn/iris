@@ -6,7 +6,7 @@ spec wins and this file is the one to fix.
 
 ## Changing the spec
 
-- The spec is frozen at `v0.4.1`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
+- The spec is frozen at `v0.5.0`. A change to `spec/**` (SPEC.md, `schema.json`, conformance
   vectors) needs a real failure trace (journal records from an actual agent) or a script that
   reproduces the failure against the reference, attached to a new entry in this file, and a
   conformance vector that pins the fix. A hypothetical scenario is not enough.
@@ -305,6 +305,106 @@ Yes, 0.4.0 breaks:
 - **Breaking.** No. The new field is optional; the wire `v` and existing journals are unchanged. A
   0.4.0 client keeps working but does not meet the new default.
 
+### Fixes to the reference after 0.4.1
+
+The spec text and `schema.json` are unchanged; three vectors are new. The faults were met in real
+deployments of iris, then reproduced against the Python reference at v0.4.1. Every test named here
+fails on that version.
+
+- **A host call's error could get lost (§3.3, §5.4).** A script that caught a store error in `try` and
+  called again ran an unsafe tool twice, and the turn ended as done. A sandbox that swallowed a
+  divergence, a park or a cancel had the same effect. The bridge now remembers the first error, repeats
+  it for every later call, and closes with the script; that error outranks what the script or the
+  sandbox made of it. What a model hook raised, for example a lost lease, outranks what the client
+  did with it, and a failed lease release never replaces the outcome
+  (`tests/core/test_raised_errors.py`).
+
+  ```text
+  before  pay ran 2 times, turn.done
+  after   pay ran 1 time, the store error reaches the host; redelivered: step.unconfirmed
+  ```
+
+- **Only budgets end a run (§5.3).** The reference stopped after 1,000 rounds, a limit the spec does not
+  have, and wrote nothing, so the run stayed open. The limit is gone. A round that appends nothing would
+  repeat for ever, so it fails the run with `turn.failed` ("drive stalled").
+- **A retried call whose tool is gone (§5.5)** got a second `step.started` that was never completed. It is
+  now answered first. Vector: `a_tool_removed_before_its_wake_is_answered_without_a_new_start`.
+- **Nothing is converted on the way in (§2.8, §4.4).** The tool name `123` ran the tool "123", `NaN`
+  passed as JSON, `"yes"` approved a call, and an object with the keys `1` and `"1"` lost one of
+  them. All are refused. Vector: `execute_arguments_with_nan_or_an_infinity_are_not_json`.
+- **A replay sees what the first pass saw (§5.5).** Postgres `jsonb` returned the double `1e21` as an
+  integer, so an approved call with that argument ended as `replay_diverged` and never ran; it also
+  reorders object keys, so a script that took the first key of a result diverged. Doubles are now
+  written so that they stay doubles, and a script gets every tool result with its keys in canonical
+  order, the first time too. Vector: `an_approved_call_with_a_large_double_runs_once`.
+- **Host defaults.** The model client gave up on a busy service within seconds; it now waits up to 5
+  minutes within the deadline, pauses the run at the deadline, and fails at once when waiting cannot
+  help. The Lambda host compacted from 2,000 tokens at any moment, even before a session's first
+  request, and dropped the user's last words and all tool results; it now compacts from 48,000 tokens,
+  only when a run is about to start, and keeps both.
+- **Cache markers.** The request-level `cache_control` is replaced by two block markers, on the system
+  prompt and on the last message. Some providers behind a router refuse the request-level field, and it
+  gave a second session nothing of the shared prompt. Two sessions of four turns each, Claude Haiku:
+
+  ```text
+  request-level  input 92880  cached 67044 (72%)  cost $0.004378
+  two markers    input 92880  cached 76424 (82%)  cost $0.003206
+  ```
+
+- **Breaking, reference only.** `OpenRouterClient(max_retries=...)` is now `busy_limit_s=...` (seconds, 0
+  never waits) and `DEFAULT_MAX_RETRIES` is `DEFAULT_BUSY_LIMIT_S`. `MAX_ITERATIONS` is gone. Journals
+  need no migration.
+
+## 0.5.0
+
+### A changed system prompt is taken up by the next message
+
+- **Changed.** A `UserMessage` that starts a new run on an existing session compares the deployment's
+  system prompt with the one the session recorded. If they differ, one `runtime.update` with the new
+  `system_prompt` goes into the same append, directly after `user.message`. A tool change at that moment
+  shares the record. In projection the record replaces the system message; later messages stay where they
+  are. Every other input keeps the prompt its run started with (SPEC §1, §2.5, §5.2, §5.3, §5.8, §5.9,
+  §6). A host that names no prompt changes nothing. `frozen_system_prompt` keeps the 0.4 behaviour.
+- **Why.** The prompt was fixed by `session.created`. A host that corrected an agent's instructions could
+  not reach any open conversation, and nothing in the journal said that the two differed.
+- **Reproduction.** Against the Python reference at v0.4.1: a session opened with the prompt `v1`, the
+  host redeployed with `v2`, then a new message.
+
+  ```text
+  system message of the second request: v1
+  records: session.created user.message llm.request llm.response assistant.message turn.done user.message llm.request llm.response assistant.message turn.done
+  ```
+
+- **Why only between runs.** A run under way has already acted on its instructions, and a resumed or
+  recovered pass must replay against the same input. A change of prompt also costs one uncached request,
+  so it should be rare: never put the time or a counter in the prompt.
+- **Vectors.** `system_prompt_change_is_taken_up_by_the_next_message`,
+  `system_prompt_change_shares_the_record_with_a_manifest_change`,
+  `system_prompt_change_waits_out_an_approval`, `system_prompt_change_waits_out_a_wake`,
+  `system_prompt_change_waits_out_a_redelivery`,
+  `system_prompt_change_is_taken_up_by_a_superseding_message`,
+  `system_prompt_change_survives_compaction`, `system_prompt_change_and_forks`,
+  `system_prompt_change_and_a_fork_of_a_changed_session`,
+  `system_prompt_change_survives_a_crash_after_the_record`,
+  `system_prompt_change_waits_out_a_deadline_pause`,
+  `system_prompt_change_waits_out_a_compacted_redelivery`,
+  `system_prompt_change_waits_out_a_compaction_after_an_approval`,
+  `system_prompt_change_is_not_recorded_by_an_input_that_starts_no_run`,
+  `system_prompt_change_is_taken_up_by_a_message_that_closes_a_forks_open_run`,
+  `system_prompt_change_is_taken_up_by_a_message_that_supersedes_a_wait`,
+  `a_deployment_that_names_no_system_prompt_changes_nothing`, `an_empty_system_prompt_is_a_prompt` and
+  `a_change_back_to_the_old_system_prompt_is_a_change`. The new vector key `frozen_system_prompt` keeps
+  `system_prompt_is_frozen_across_compaction` as it was, and `set_system_prompt` may be null.
+- **Breaking.** Yes.
+  - An open session takes up a changed prompt with its next message, unless `frozen_system_prompt` is set.
+  - A reader that projects a journal must read `runtime.update.system_prompt`.
+  - 0.4 and 0.5 workers must not share sessions while prompts change: a 0.4 reader ignores the field,
+    keeps sending the old prompt, writes it into its anchors and shows an empty update as
+    "(runtime update)". To upgrade step by step, set `frozen_system_prompt` until every worker runs 0.5.
+  - In the Python reference, `DriveDeps.system_prompt` now defaults to `None`: no prompt named.
+
+  The wire `v` and `anchor_version` 2 are unchanged. 0.4 journals need no migration.
+
 ## Road to 1.0
 
 The spec is not reopened by review. Between releases a change needs a real trace or a
@@ -341,6 +441,7 @@ After 1.0, changes follow §6: additive ones in 1.x, breaking ones in a new majo
   journal. The compute is released, and the host arms a wake-up that calls `drive()` again.
 - **One `execute` tool.** The model gets a single static CodeMode tool and calls real tools from
   a sandboxed script, so adding a tool or skill never changes the tool list or the cached prompt.
+  The system prompt is fixed for a run and changes only between runs, when the host deploys a new one.
 - **One writer per session.** Each session has a fenced lease, and every append is a
   compare-and-swap on the journal offset. Client stream events are written in the same append
   (transactional outbox), so the stream can never show something the journal does not have.
@@ -387,8 +488,8 @@ After 1.0, changes follow §6: additive ones in 1.x, breaking ones in a new majo
 
 ## History and compaction
 
-- **Append-only, frozen prefix.** The journal is never rewritten. A compaction anchor is a
-  checkpoint holding everything later drives need (frozen system prompt, counters, the open
+- **Append-only journal, stable prefix.** The journal is never rewritten. A compaction anchor is a
+  checkpoint holding everything later drives need (the system prompt in force, counters, the open
   run's principal, origin, latest approval and latest wake), so no code path reads behind it. An
   anchor with an unknown `anchor_version` fails instead of being guessed at.
 - **Tool-call ids are iris's own.** Model-supplied ids are replaced at ingress by `tc{seq}` from a
@@ -425,6 +526,8 @@ Accepted on purpose; each is fixed only if a real trace shows it.
 
 - **Compaction inside `drive()` holds the lease** while the summarizer runs, so with a model
   summarizer the session is busy for that call. External compactors summarize off-lease (§5.8).
+  An interrupt is seen only after that call, which may wait for a busy model for up to half of the
+  time left.
 - **An interrupt waits for a tool call under way.** The call completes and is journaled first.
 - **The cost of an interrupted model call is not recorded.** The call ends before its usage is known;
   the run is over, so no budget check depends on it.
@@ -432,6 +535,12 @@ Accepted on purpose; each is fixed only if a real trace shows it.
   hands over; a client may join pieces.
 - **Hot sessions.** One writer per session and no queue: a session does at most one turn at a
   time, and contending callers retry with backoff.
+- **Computing after a slow host call can pass the deadline** in the Python reference. Monty's time limit
+  counts only the script's own computing and is fixed when the pass starts. A script is stopped when a
+  host call returns after `deadline_at`, but if the call returned just before, the computing that follows
+  can overrun by at most the time spent in host calls, and never by more than the 5 s limit.
+- **Very long integers.** The Python reference refuses integers of more than 4,300 digits as invalid
+  values, the language's own limit.
 - **Unreadable snapshots fail the pass.** A sandbox that cannot decode a `state_blob` may
   return `Failed` instead of replaying from the start (§3.3); the Python reference does.
 - **Lease expiry instant** is unspecified: whether a lease is still held at exactly
@@ -453,7 +562,7 @@ Each removal is a spec change and follows the rule above.
 | A3 | **One wait, one key.** Each park has a unique `wake_id` (approval: also `call_id`), and only that key, or an explicit supersede or cancel, ends it. No timers in the core. |
 | A4 | **At least once.** An input is applied once; redelivering the input that was driving a crashed run resumes it; anything else is a `NoOp`. |
 | A5 | **Every loop is bounded** by a per-run counter that survives compaction. |
-| A6 | **Append-only history.** The prefix is frozen, and a compaction anchor holds everything needed to never read behind it. |
+| A6 | **Append-only history.** The journal is never rewritten, the prefix is fixed for a run, and a compaction anchor holds everything needed to never read behind it. |
 | A7 | **Clean boundary.** Untrusted values are sanitized to strict JSON once, on entry; unsafe identity and configuration are rejected. |
 
 ### Candidates

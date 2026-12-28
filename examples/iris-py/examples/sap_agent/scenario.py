@@ -109,6 +109,10 @@ def _first_user_text(body: dict[str, Any]) -> tuple[str, int]:
         if isinstance(entry, dict):
             message = cast("dict[str, object]", entry)
             content = message.get("content")
+            if isinstance(content, list):
+                # Block form, sent to models whose prompt cache is asked for with markers.
+                blocks = cast("list[dict[str, str]]", content)
+                content = "".join(block.get("text", "") for block in blocks)
             if message.get("role") == "user" and isinstance(content, str):
                 return content, len(entries)
     return "", len(entries)

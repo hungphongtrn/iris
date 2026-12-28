@@ -10,6 +10,7 @@ Concurrency model (serverless-safe, no advisory locks, no lock held across calls
 """
 
 import json
+import re
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -48,6 +49,20 @@ from iris.core.types import (
 
 _MAX_FORK_DEPTH = 1024
 """Guard against a corrupted (cyclic) fork chain."""
+
+_STRING_OR_EXPONENT = re.compile(r'("[^"\\]*(?:\\.[^"\\]*)*")|-?\d+(?:\.\d+)?e\+\d+')
+"""A JSON string (kept as it is) or a number written with a positive exponent."""
+
+
+def _jsonb_text(value: object) -> str:
+    """JSON text for a jsonb write that reads back with every double still a double.
+
+    jsonb keeps `1e+21` as an integer numeral, which is read as an int. It keeps the
+    fraction of `1000000000000000000000.0`.
+    """
+    text = json.dumps(value, separators=(",", ":"))
+    return _STRING_OR_EXPONENT.sub(lambda m: m[1] or format(float(m[0]), ".1f"), text)
+
 
 _ACQUIRE_SQL = """
     INSERT INTO sessions
@@ -449,11 +464,11 @@ class PgJournal:
                 batch.session_id,
                 batch.expected_offset,
                 batch.now,
-                json.dumps(stamped_records, separators=(",", ":")),
+                _jsonb_text(stamped_records),
                 batch.session_id,
                 len(batch.events),
                 batch.now,
-                json.dumps(stamped_events, separators=(",", ":")),
+                _jsonb_text(stamped_events),
                 Jsonb(result.model_dump(mode="json")),
                 batch.session_id,
                 batch.idempotency_key,

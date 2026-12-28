@@ -18,7 +18,8 @@ normative rules are in [spec/SPEC.md](../spec/SPEC.md) §3.3 and §5.
   (`tool.parked.state_artifact`); one over the host's `max_snapshot_bytes` fails the run. Replay checks each call's tool name and arguments: a mismatch ends
   the pass with `replay_diverged`.
 - A pass can be cut short at a tool call (approval, delay, `unconfirmed`, divergence, call budget,
-  cancel, deadline). The script cannot catch this with `try`.
+  cancel, deadline, a journal error). A `try` in the script does not help: the pass ends there and no
+  later call runs.
 
 ## Language and limits
 
@@ -34,9 +35,11 @@ No filesystem, network, environment or process access: `open`, `os.getenv` and `
 `PermissionError`. The clock is frozen at 2026-01-01 00:00 UTC, `time.sleep` returns at once and
 `random` is seeded from the session id, so each run of a script draws the same sequence.
 
-Per pass: 5 s of execution, 64 MiB of memory, recursion depth 200, 1000 suspensions (fixed
+Per pass: 5 s of the script's own computing (time in host calls does not count), 64 MiB of memory, recursion depth 200, 1000 suspensions (fixed
 defaults; `drive()` does not configure them), and `ExecBudget.max_tool_calls_per_turn` (16)
-`tools.call` invocations.
+`tools.call` invocations. When the invocation has a deadline, the 5 s shrink to the time left at the
+start of the pass, and a host call that returns after the deadline ends the pass as failed. Error
+messages name the script's own line numbers.
 
 ## Host calls
 
@@ -53,6 +56,7 @@ artifacts.read(artifact_id)  # text, or {"encoding": "base64", "data": ...}
 Only `tools.call` is journaled. Problems with a call mostly come back as values
 (`{"status": "error", "code": ...}`, or `rejected` for a refused approval), so check the result.
 A wrong argument shape raises `TypeError` in the script.
+A result's keys come in canonical (sorted) order, so a replay sees the same order.
 
 ## Result and output
 

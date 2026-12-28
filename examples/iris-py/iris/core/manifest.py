@@ -99,7 +99,7 @@ def render_runtime_update(diff: ManifestDiff, current: Manifest) -> str:
 
     Added and changed entries get a one-line description; removed names are only
     listed. The block is appended as a `role="user"` delta message and never mutates
-    the frozen system prompt.
+    the system prompt.
 
     Args:
         diff: Diff produced by :func:`diff_manifest`.

@@ -33,6 +33,10 @@ STARTUP_ALLOWANCE_S = 20.0
 _BOOT = "from iris.adapters.monty.forked import main; main()"
 
 
+class DeadlinePassedError(BaseException):
+    """A host call came back after `deadline_at`; not an Exception, so no script sees it."""
+
+
 class _Helper:
     """One helper interpreter and the pipe to it."""
 
@@ -132,6 +136,8 @@ def _answer(bridge: HostBridge, fn_name: str, args: dict[str, object]) -> tuple[
         return "park", exc.pending_call
     except AbortPassError as exc:
         return "abort", (exc.reason, exc.payload)
+    except DeadlinePassedError as exc:
+        return "deadline", str(exc)
     except Exception as exc:  # noqa: BLE001  # delivered to script code by the helper
         if type(exc).__module__ == builtins.__name__:
             return "raise", exc
@@ -152,6 +158,8 @@ class _PipeBridge:
             raise ParkExecutionError(payload)
         if kind == "abort":
             raise AbortPassError(*payload)
+        if kind == "deadline":
+            raise DeadlinePassedError(payload)
         if kind == "raise":
             raise payload
         return payload

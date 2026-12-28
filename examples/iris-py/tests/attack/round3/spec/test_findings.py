@@ -114,6 +114,7 @@ def test_system_prompt_is_frozen_for_the_session() -> None:
     harness = make_harness([chat_response(content="a"), chat_response(content="b")])
     harness.drive("s1", message())
     first = harness.model.requests[0].messages[0].content
+    harness.frozen_system_prompt = True
     harness.system_prompt = "changed by a deploy"
     harness.drive("s1", message("again"))
     assert harness.model.requests[1].messages[0].content == first

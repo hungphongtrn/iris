@@ -3150,6 +3150,7 @@
     {
       "name": "system_prompt_is_frozen_across_compaction",
       "description": "The prompt comes from session.created, even behind an anchor and after a redeploy.",
+      "frozen_system_prompt": true,
       "compaction_threshold": 1,
       "model": [
         {
@@ -9659,6 +9660,2056 @@
           "expect_records": [
             "cancel.requested",
             "turn.done"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_tool_removed_before_its_wake_is_answered_without_a_new_start",
+      "description": "A safe tool returns pending and is removed before its wake arrives. The retry is answered unknown_tool: the started step is completed, tool.completed(status=error) is streamed, and no second step.started is written (SPEC 5.5).",
+      "tools": [
+        {
+          "name": "job",
+          "replay": "safe",
+          "behaviour": {
+            "type": "pending",
+            "wake_at": "2026-12-23T00:00:00Z"
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"job\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "delay"
+          }
+        },
+        {
+          "remove_tools": [
+            "job"
+          ],
+          "input": {
+            "type": "resume.delay",
+            "wake_id": "$park.wake_id"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_step_result": {
+            "status": "error",
+            "code": "unknown_tool",
+            "tool": "job"
+          },
+          "expect_record_fields": [
+            {
+              "type": "step.started",
+              "index": -1,
+              "fields": {
+                "attempt": 1
+              }
+            }
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "tool.completed",
+              "index": 0,
+              "fields": {
+                "status": "error"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "execute_arguments_with_nan_or_an_infinity_are_not_json",
+      "description": "NaN, Infinity and -Infinity are not JSON, so execute arguments that hold one are answered invalid_arguments and the code does not run (SPEC 5.3 Step B item 6).",
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "arguments": "{\"code\": \"stdout ran\", \"limit\": NaN}"
+            },
+            {
+              "id": "c2",
+              "arguments": "{\"code\": \"stdout ran\", \"limit\": Infinity}"
+            },
+            {
+              "id": "c3",
+              "arguments": "{\"code\": \"stdout ran\", \"limit\": -Infinity}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_execute_statuses": [
+            "error",
+            "error",
+            "error"
+          ],
+          "expect_execute_content_fields": [
+            {
+              "status": "error",
+              "code": "invalid_arguments"
+            },
+            {
+              "status": "error",
+              "code": "invalid_arguments"
+            },
+            {
+              "status": "error",
+              "code": "invalid_arguments"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an_approved_call_with_a_large_double_runs_once",
+      "description": "A store that writes JSON numbers as decimals must still hand a double back as a double: an approval-gated call with the argument 1e21 matches its parked record and runs once after approval (SPEC 4 rule 3, 5.5).",
+      "tools": [
+        {
+          "name": "guarded",
+          "approval": "required",
+          "behaviour": {
+            "type": "echo"
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"guarded\", \"args\": {\"n\": 1e21}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true,
+            "approver_scopes": [
+              "sap:approve"
+            ]
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_tool_calls": {
+            "guarded": 1
+          },
+          "expect_execute_statuses": [
+            "ok"
+          ],
+          "expect_step_result": {
+            "echo": {
+              "n": 1e+21
+            },
+            "correlation_id": "run-1.t0.c0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_is_taken_up_by_the_next_message",
+      "description": "A changed prompt goes in one runtime.update right after the user.message that starts the next run. It replaces the system message and adds no user message.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_no_records": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": 0,
+              "fields": {
+                "system_prompt": "You are the second deployment.",
+                "rendered_text": "",
+                "diff.added_tools": [],
+                "diff.removed_tools": [],
+                "diff.changed_tools": []
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "8d06b6ced7d6e860b5afdfa7d85f8bb518551274d7cdd6c64ce845379e552d2c"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "three"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 6,
+                "messages_sha256": "27fbe10aa71f462a81042c4c349f9bb582d0622421e14b4732de23c93327299f"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_shares_the_record_with_a_manifest_change",
+      "description": "A new prompt and a new tool go in one runtime.update, so the manifest check before the model call finds nothing left to announce. The rendered text format is not asserted.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "add_tools": [
+            {
+              "name": "beta",
+              "description": "Second tool",
+              "behaviour": {
+                "type": "constant",
+                "value": 2
+              }
+            }
+          ],
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": 0,
+              "fields": {
+                "system_prompt": "You are the second deployment.",
+                "diff.added_tools": [
+                  "beta"
+                ],
+                "announced_manifest.tools.0.name": "beta"
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 5
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_waits_out_an_approval",
+      "description": "An approved run keeps the prompt it started with. The next message takes up the new one.",
+      "tools": [
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "behaviour": {
+            "type": "constant",
+            "value": {}
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        },
+        {
+          "kind": "text",
+          "content": "again"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_no_records": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "833ae0ec2f7bb4c7e521aba18b800ee27523a26d3361758e284db672a0d64a6f"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": 0,
+              "fields": {
+                "system_prompt": "You are the second deployment."
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 6,
+                "messages_sha256": "cc5a1b24d24e55ffd71703aa30eb3670eee5fb434fd7c4eba44143ad530ed2cc"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_waits_out_a_wake",
+      "description": "A woken run keeps the prompt it started with. The next message takes up the new one.",
+      "tools": [
+        {
+          "name": "slow",
+          "behaviour": {
+            "type": "sequence",
+            "values": [
+              {
+                "type": "pending",
+                "wake_at": "2026-12-23T00:05:00Z",
+                "note": "waiting"
+              },
+              {
+                "type": "constant",
+                "value": {
+                  "ok": true
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"slow\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        },
+        {
+          "kind": "text",
+          "content": "again"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "delay"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "resume.delay",
+            "wake_id": "$park.wake_id"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "advance_s": 300,
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_no_records": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "597ae405b252aed9f7d79c0befb447395794d13d6c105dbc0923edfaca2a9b5b"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": 0,
+              "fields": {
+                "system_prompt": "You are the second deployment."
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 6,
+                "messages_sha256": "04b524787c313faf23e629da403cb27ec796ef7118508e27fc2209fc03944cfc"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_waits_out_a_redelivery",
+      "description": "A redelivery that resumes a run under way keeps that run's prompt. The next message takes up the new one.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "crash_after_record": "user.message",
+          "expect_raise": "simulated_crash"
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 2,
+                "messages_sha256": "e440aafc423ac303a2b06f7dc1c7fdb423d72a1cba27fe7bd8002ddbaf5022e5"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two",
+            "message_id": "m2"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "8d06b6ced7d6e860b5afdfa7d85f8bb518551274d7cdd6c64ce845379e552d2c"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_is_taken_up_by_a_superseding_message",
+      "description": "A message that supersedes a parked run starts a new run, so it takes up the new prompt.",
+      "tools": [
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "behaviour": {
+            "type": "constant",
+            "value": {}
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "new plan"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "different request"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "approval.superseded",
+            "execute.result",
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": 0,
+              "fields": {
+                "system_prompt": "You are the second deployment."
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 5,
+                "messages_sha256": "dae5d0c11014faffca5d327b63cd6b5c49f3f2a8d6f551eabb7d48249264cb1b"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_survives_compaction",
+      "description": "An anchor carries the prompt in force, and later requests are built from it.",
+      "compaction_threshold": 1,
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        },
+        {
+          "kind": "text",
+          "content": "d"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records_contain": [
+            "runtime.update",
+            "compaction"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "three"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records_contain": [
+            "compaction"
+          ],
+          "expect_no_records": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "compaction",
+              "index": -1,
+              "fields": {
+                "system_prompt": "You are the second deployment."
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "four"
+          },
+          "stop_compacting": true,
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "a037f27bcbe600cf542f72a22cdc1e09f79f94b76ea5b1a3e900d16eb2dd5be1"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_and_forks",
+      "description": "A fork reads the prompt from the records it sees. A fork taken before a change sees the old prompt, and its next message takes up the deployed one.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        },
+        {
+          "kind": "text",
+          "content": "d"
+        },
+        {
+          "kind": "text",
+          "content": "e"
+        },
+        {
+          "kind": "text",
+          "content": "f"
+        },
+        {
+          "kind": "text",
+          "content": "g"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "on the early fork"
+          },
+          "fork_to": "early",
+          "set_system_prompt": null,
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "session": "conf-session",
+          "set_system_prompt": "You are the second deployment.",
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "still early"
+          },
+          "session": "early",
+          "set_system_prompt": null,
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 6,
+                "messages_sha256": "252b0d6bcf11b3868b09fd5a5483e4cf2c27c7c26a85a2bb3a8b10c382943d38"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "redeployed"
+          },
+          "session": "early",
+          "set_system_prompt": "You are the third deployment.",
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the third deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 8,
+                "messages_sha256": "6c5cf7d431a4abda568a855660a9514ee8b7a427b1fd442287f79fb0c6b27420"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "on the late fork"
+          },
+          "session": "conf-session",
+          "set_system_prompt": null,
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "fork"
+          },
+          "fork_to": "late",
+          "set_system_prompt": "You are the second deployment.",
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 8,
+                "messages_sha256": "acaffa6108db4e0b8ef9541ae68a996cb2a4004cda4892f3f1a656203da254c5"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_and_a_fork_of_a_changed_session",
+      "description": "A fork sees a change made before it. A fork whose deployment changed takes that up with its next message.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        },
+        {
+          "kind": "text",
+          "content": "d"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "same deployment"
+          },
+          "fork_to": "kept",
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 6,
+                "messages_sha256": "a16217771093dfc889e14c94456d9fd0048bc29e41aff40db7de25002eeadf9b"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "new deployment"
+          },
+          "fork_to": "moved",
+          "set_system_prompt": "You are the third deployment.",
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the third deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 8,
+                "messages_sha256": "df0d6873f252480c496592a71271d963e46355a5999a4107f6093dda43e251f1"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_survives_a_crash_after_the_record",
+      "description": "The record is in the user.message append. After a crash and another deploy, the redelivery keeps the recorded prompt and appends nothing twice.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two",
+            "message_id": "m2"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "crash_after_record": "user.message",
+          "expect_raise": "simulated_crash",
+          "expect_records": [
+            "user.message",
+            "runtime.update"
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two",
+            "message_id": "m2"
+          },
+          "set_system_prompt": "You are the third deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "8d06b6ced7d6e860b5afdfa7d85f8bb518551274d7cdd6c64ce845379e552d2c"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "three",
+            "message_id": "m3"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the third deployment."
+        }
+      ]
+    },
+    {
+      "name": "a_deployment_that_names_no_system_prompt_changes_nothing",
+      "description": "An existing session keeps its prompt, and a new session records an empty one.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": null,
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_record_fields": [
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "c5c28481dc837a723a36d6eee3d689db7891267c80285dba91447f82962bcd20"
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "hello"
+          },
+          "session": "conf-other",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "(empty)",
+          "expect_record_fields": [
+            {
+              "type": "session.created",
+              "index": 0,
+              "fields": {
+                "system_prompt": ""
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 2,
+                "messages_sha256": "f749458ee5677731329d3be52fc1de521d58a48d9eac1c38c9c4928b575fdd0f"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an_empty_system_prompt_is_a_prompt",
+      "description": "A change to the empty string is recorded, and the request holds the placeholder.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": "",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "(empty)",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": 0,
+              "fields": {
+                "system_prompt": "",
+                "rendered_text": ""
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 4,
+                "messages_sha256": "91ac251189e8a6a63a41baae8961753297e4a6fd14151f50eda303f3bd2f6fb1"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_change_back_to_the_old_system_prompt_is_a_change",
+      "description": "The comparison is with the prompt in force, not with any earlier one.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "three"
+          },
+          "set_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": 1,
+              "fields": {
+                "system_prompt": "You are an iris test agent. Use execute to call tools."
+              }
+            },
+            {
+              "type": "llm.request",
+              "index": -1,
+              "fields": {
+                "message_count": 6,
+                "messages_sha256": "2372ad1fecbad74ebf2fb131de6b944f410052bbfd891943e7ccf83bc96bec13"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_waits_out_a_deadline_pause",
+      "description": "A run paused at the deadline keeps its prompt, whether a redelivery or its wake resumes it.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "deadline_after_s": 0,
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "deadline"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "clear_deadline": true,
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "wake.consumed",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two",
+            "message_id": "m2"
+          },
+          "deadline_after_s": 0,
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "deadline"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "turn.paused"
+          ],
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": -1,
+              "fields": {
+                "system_prompt": "You are the second deployment."
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "resume.delay",
+            "wake_id": "$park.wake_id"
+          },
+          "set_system_prompt": "You are the third deployment.",
+          "clear_deadline": true,
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "wake.consumed",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "three",
+            "message_id": "m3"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the third deployment."
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_waits_out_a_compacted_redelivery",
+      "description": "A run compacted before its worker died keeps its prompt when the message is redelivered.",
+      "compaction_threshold": 1,
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        },
+        {
+          "kind": "text",
+          "content": "c"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two",
+            "message_id": "m2"
+          },
+          "crash_after_record": "compaction",
+          "expect_raise": "simulated_crash",
+          "expect_records": [
+            "user.message",
+            "compaction"
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two",
+            "message_id": "m2"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_no_records": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools."
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "three",
+            "message_id": "m3"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records_contain": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_waits_out_a_compaction_after_an_approval",
+      "description": "An anchor written while an approved run continues stores the prompt that run started with, not the deployed one.",
+      "tools": [
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "behaviour": {
+            "type": "constant",
+            "value": {}
+          }
+        }
+      ],
+      "compaction_threshold": 1,
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        },
+        {
+          "kind": "text",
+          "content": "again"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "$park.call_id",
+            "approved": true
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records_contain": [
+            "compaction"
+          ],
+          "expect_no_records": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are an iris test agent. Use execute to call tools.",
+          "expect_record_fields": [
+            {
+              "type": "compaction",
+              "index": -1,
+              "fields": {
+                "system_prompt": "You are an iris test agent. Use execute to call tools."
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records_contain": [
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_is_not_recorded_by_an_input_that_starts_no_run",
+      "description": "A duplicate message, a stale wake, a stale decision and an idle cancel append nothing, so the change waits for the next message.",
+      "model": [
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one",
+            "message_id": "m1"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "duplicate_message"
+          },
+          "expect_records": []
+        },
+        {
+          "input": {
+            "type": "resume.delay",
+            "wake_id": "wake-9"
+          },
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "stale_wake"
+          },
+          "expect_records": []
+        },
+        {
+          "input": {
+            "type": "approval.decision",
+            "call_id": "call-9",
+            "approved": true
+          },
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "stale_approval"
+          },
+          "expect_records": []
+        },
+        {
+          "input": {
+            "type": "cancel"
+          },
+          "expect_outcome": {
+            "type": "noop",
+            "reason": "idle"
+          },
+          "expect_records": []
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two",
+            "message_id": "m2"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment."
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_is_taken_up_by_a_message_that_closes_a_forks_open_run",
+      "description": "A message on a fork that inherited an open run closes it and starts a run, which takes up the new prompt.",
+      "tools": [
+        {
+          "name": "danger",
+          "replay": "unsafe",
+          "approval": "required",
+          "behaviour": {
+            "type": "constant",
+            "value": {}
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"danger\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "on the fork"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "approval"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "on the fork"
+          },
+          "fork_to": "child",
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records": [
+            "approval.superseded",
+            "execute.result",
+            "turn.failed",
+            "user.message",
+            "runtime.update",
+            "llm.request",
+            "llm.response",
+            "assistant.message",
+            "turn.done"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": -1,
+              "fields": {
+                "system_prompt": "You are the second deployment."
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "system_prompt_change_is_taken_up_by_a_message_that_supersedes_a_wait",
+      "description": "A message that supersedes a delay park or a deadline pause takes up the new prompt.",
+      "tools": [
+        {
+          "name": "slow",
+          "behaviour": {
+            "type": "pending",
+            "wake_at": "2026-12-23T00:05:00Z",
+            "note": "waiting"
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"slow\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "a"
+        },
+        {
+          "kind": "text",
+          "content": "b"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "one"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "delay"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "two"
+          },
+          "set_system_prompt": "You are the second deployment.",
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records_contain": [
+            "wake.consumed",
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are the second deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": -1,
+              "fields": {
+                "system_prompt": "You are the second deployment."
+              }
+            }
+          ]
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "three"
+          },
+          "deadline_after_s": 0,
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "deadline"
+          }
+        },
+        {
+          "input": {
+            "type": "user.message",
+            "text": "four"
+          },
+          "set_system_prompt": "You are the third deployment.",
+          "clear_deadline": true,
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_records_contain": [
+            "wake.consumed",
+            "runtime.update"
+          ],
+          "expect_system_prompt": "You are the third deployment.",
+          "expect_record_fields": [
+            {
+              "type": "runtime.update",
+              "index": -1,
+              "fields": {
+                "system_prompt": "You are the third deployment."
+              }
+            }
           ]
         }
       ]

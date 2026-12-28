@@ -40,9 +40,30 @@ class LiveGeneration:
         """Reply text committed to the stream so far, sanitized."""
         self.interrupted = False
         """The client was told the run's cancel flag is set."""
+        self._raised: BaseException | None = None
 
     def on_text(self, piece: str) -> None:
         """Commit one piece as a `text.delta`, holding back half a surrogate pair."""
+        self._guarded(lambda: self._commit(piece))
+
+    def cancelled(self) -> bool:
+        """True once the run's cancel flag is set."""
+        return self._guarded(self._flagged)
+
+    def _guarded[T](self, hook: Callable[[], T]) -> T:
+        """Run a hook; what one of them raised is raised again by every later one."""
+        self._reraise()
+        try:
+            return hook()
+        except BaseException as exc:
+            self._raised = exc
+            raise
+
+    def _reraise(self) -> None:
+        if self._raised is not None:
+            raise self._raised
+
+    def _commit(self, piece: str) -> None:
         piece = self._held + piece
         self._held = ""
         if piece and _HIGH_SURROGATES[0] <= piece[-1] <= _HIGH_SURROGATES[1]:
@@ -58,8 +79,7 @@ class LiveGeneration:
         self._chunks += 1
         self.text += delta
 
-    def cancelled(self) -> bool:
-        """True once the run's cancel flag is set."""
+    def _flagged(self) -> bool:
         if not self.interrupted and self._cancel_requested():
             self.interrupted = True
         return self.interrupted
@@ -77,7 +97,13 @@ class LiveGeneration:
         if deadline_at is not None:
             offered["deadline_at"] = deadline_at
         complete = cast("Callable[..., ModelResult]", model.complete)
-        result = complete(request, **{k: v for k, v in offered.items() if k in _declared(model)})
+        try:
+            result = complete(
+                request, **{k: v for k, v in offered.items() if k in _declared(model)}
+            )
+        finally:
+            # Whatever the client did with a hook's error, it ends the call.
+            self._reraise()
         if not _reply_text(result).startswith(self.text):
             raise ModelCallError(MISMATCH, raw_request=result.raw_request, retryable=True)
         return result

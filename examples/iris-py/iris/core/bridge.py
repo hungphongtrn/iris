@@ -28,6 +28,7 @@ from iris.core.canonical import (
     SanitizeMark,
     args_hash,
     canonical_json,
+    canonical_order,
     json_value,
     sanitize_mark,
     sanitize_text,
@@ -97,6 +98,14 @@ holder, so dispatching it here would execute one step_key twice.
 
 CrashHook = Callable[[str, str], None]
 """Test hook: crash(point, step_key) raises to simulate the worker dying."""
+
+_LOOKUP_ARGS = {
+    "tools.search": "query",
+    "tools.describe": "name",
+    "skills.load": "name",
+    "artifacts.read": "artifact_id",
+}
+"""Each discovery host function and its one argument, a string."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +348,9 @@ class JournalBridge(HostBridge):
         self._visited: set[str] = set()
         self.failure: Exception | None = None
         """The ArtifactStore error behind an ABORT_ARTIFACT abort, for drive to re-raise."""
+        self.raised: BaseException | None = None
+        """What the first failed host call raised; it ends the pass, whoever caught it."""
+        self._closed = False
 
     @property
     def visited(self) -> set[str]:
@@ -354,27 +366,51 @@ class JournalBridge(HostBridge):
 
     @override
     def call(self, fn_name: str, args: dict[str, object]) -> object:
-        """Serve one host call: discovery reads directly, tools.call through replay."""
-        if fn_name == "tools.call":
-            return self._tool_call(str(args.get("name", "")), _mapping(args.get("args")))
-        return self._discovery(fn_name, args)
+        """Serve one host call: discovery reads directly, tools.call through replay.
+
+        Once a call has raised, every later one raises the same and does nothing else.
+
+        Raises:
+            RuntimeError: The bridge is closed.
+        """
+        if self._closed:
+            msg = "the execute pass is over"
+            raise RuntimeError(msg)
+        if self.raised is not None:
+            raise self.raised
+        try:
+            if fn_name == "tools.call":
+                answer = self._tool_call(args.get("name", ""), args.get("args", {}))
+                return canonical_order(answer)
+            return self._discovery(fn_name, args)
+        except BaseException as exc:
+            self.raised = exc
+            raise
+
+    def close(self) -> None:
+        """Take no more calls: the script is over."""
+        self._closed = True
 
     def _discovery(self, fn_name: str, args: dict[str, object]) -> object:
         """Serve a non-journaled discovery host function from registry/artifacts.
 
         SPEC §3.3.
         """
+        field = _LOOKUP_ARGS.get(fn_name)
+        if field is None:
+            return {"status": "error", "code": "unknown_host_function", "fn": fn_name}
+        value = args.get(field, "")
+        if not isinstance(value, str):
+            detail = f"{field} is not a string"
+            return {"status": "error", "code": "invalid_arguments", "detail": detail}
         if fn_name == "tools.search":
-            query = str(args.get("query", ""))
-            specs = sorted(self._registry.search_tools(query), key=lambda spec: spec.name)
+            specs = sorted(self._registry.search_tools(value), key=lambda spec: spec.name)
             return [spec.model_dump(mode="json") for spec in specs]
         if fn_name == "tools.describe":
-            return _spec_json(self._registry.get_tool(str(args.get("name", ""))))
+            return _spec_json(self._registry.get_tool(value))
         if fn_name == "skills.load":
-            return _spec_json(self._registry.get_skill(str(args.get("name", ""))))
-        if fn_name == "artifacts.read":
-            return self._read_artifact(str(args.get("artifact_id", "")))
-        return {"status": "error", "code": "unknown_host_function", "fn": fn_name}
+            return _spec_json(self._registry.get_skill(value))
+        return self._read_artifact(value)
 
     def _read_artifact(self, artifact_id: str) -> object:
         """Return UTF-8 text when decodable, else a base64 envelope, or an error dict.
@@ -392,7 +428,7 @@ class JournalBridge(HostBridge):
 
     # ------------------------------------------------------------------ tools.call
 
-    def _tool_call(self, tool_name: str, tool_args: dict[str, object]) -> object:
+    def _tool_call(self, name: object, tool_args: object) -> object:
         """Resolve or dispatch one tools.call according to its journaled state.
 
         Names and arguments come from sandboxed script code, so they are sanitized
@@ -403,7 +439,7 @@ class JournalBridge(HostBridge):
         SPEC §5.4.
         """
         self._check_cancelled()
-        tool_name = sanitize_text(tool_name)
+        tool_name = sanitize_text(name if isinstance(name, str) else "")
         self._calls += 1
         if self._calls > self._ctx.budget.max_tool_calls_per_turn:
             raise AbortPassError(ABORT_MAX_TOOL_CALLS)
@@ -411,6 +447,11 @@ class JournalBridge(HostBridge):
         self._n += 1
         self._visited.add(step_key)
         records = self._records_for(step_key)
+        if not isinstance(name, str):
+            return self._invalid_arguments(step_key, tool_name, records, "name is not a string")
+        # Anything but an object counts as empty, so a parked call still matches.
+        if not isinstance(tool_args, dict):
+            tool_args = {}
         try:
             tool_args = cast("dict[str, object]", json_value(tool_args))
         except ValueError as exc:
@@ -580,8 +621,14 @@ class JournalBridge(HostBridge):
         self._check_cancelled()
         if self._ctx.past_deadline is not None and self._ctx.past_deadline():
             raise AbortPassError(ABORT_DEADLINE)
+        handler = self._registry.get_handler(tool_name)
+        if handler is None:
+            # Answered before it is started again: the earlier start must not stay open.
+            code = "tool_unavailable" if self._registry.get_tool(tool_name) else "unknown_tool"
+            result: dict[str, object] = {"status": "error", "code": code, "tool": tool_name}
+            return self._complete_with_error(step_key, tool_name, result)
         self._start(step_key, tool_name, digest, attempt)
-        return self._dispatch(step_key, tool_name, tool_args, digest, attempt)
+        return self._dispatch(step_key, tool_name, tool_args, digest, attempt, handler=handler)
 
     def _resolve_fresh(
         self,
@@ -879,7 +926,17 @@ class JournalBridge(HostBridge):
         result: dict[str, object] = {"status": "error", "code": code, "step_key": step_key}
         if detail is not None:
             result["detail"] = sanitize_text(detail)
-        record, seen = self._completed(step_key, result, sanitize_mark(detail))
+        return self._complete_with_error(step_key, tool_name, result, sanitize_mark(detail))
+
+    def _complete_with_error(
+        self,
+        step_key: str,
+        tool_name: str,
+        result: dict[str, object],
+        mark: SanitizeMark | None = None,
+    ) -> object:
+        """Journal an error as a started step's completion and stream it."""
+        record, seen = self._completed(step_key, result, mark)
         self._log.append(
             [record],
             [ToolCompletedEvent(step_key=step_key, tool=tool_name, status="error")],
@@ -962,13 +1019,6 @@ def _spec_json(spec: object) -> object:
     if isinstance(spec, BaseModel):
         return spec.model_dump(mode="json")
     return spec
-
-
-def _mapping(value: object) -> dict[str, object]:
-    """Coerce a host-call argument to a string-keyed mapping."""
-    if isinstance(value, dict):
-        return {str(key): item for key, item in value.items()}
-    return {}
 
 
 __all__ = [

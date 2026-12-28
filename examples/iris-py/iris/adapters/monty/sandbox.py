@@ -25,6 +25,7 @@ script code (the VM is closed without resuming).
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
@@ -45,7 +46,7 @@ from pydantic_monty import (
     ResourceLimits,
 )
 
-from iris.adapters.monty.forked import execute_in_helper
+from iris.adapters.monty.forked import DeadlinePassedError, execute_in_helper
 from iris.core.errors import AbortPassError, ParkExecutionError
 from iris.core.types import (
     Completed,
@@ -88,6 +89,10 @@ WORKER_GRACE_S = 2.0
 """Seconds past the duration limit before a silent Monty worker is killed."""
 
 _MIN_DOTTED_PARTS = 2
+
+_LISTED_NAME_CHARS = 128
+_LISTED_RESULT_CHARS = 500
+"""Caps on one tool call listed in the error of a pass stopped at the deadline."""
 
 _HOST_FUNCTION_PARAMS: dict[str, tuple[str, ...]] = {
     "tools.call": ("name", "args"),
@@ -196,14 +201,6 @@ def _module_from_tree(node: dict[str, object]) -> ExternalModule:
             else _host_stub
         )
     return ExternalModule(attrs)
-
-
-def _prepend_imports(code: str, modules: dict[str, ExternalModule]) -> str:
-    """Pre-import exposed host modules so dotted host calls work without imports."""
-    if not modules:
-        return code
-    names = ", ".join(sorted(modules))
-    return f"import {names}\n{code}"
 
 
 def _normalize_unknown_args(
@@ -452,12 +449,60 @@ def _resolve_deadline(context: SandboxContext, now: Callable[[], datetime]) -> S
     )
 
 
+class _DeadlineBridge:
+    """Ends the pass when a host call comes back after the deadline (SPEC §3.3).
+
+    Monty's duration limit counts only the script's own computing, and cannot be
+    lowered once the pass has started. The error lists the tool calls that had returned, so
+    that the model checks before it repeats one. A returned call may have answered an error.
+    """
+
+    def __init__(self, bridge: HostBridge, expired: Callable[[], bool]) -> None:
+        self._bridge = bridge
+        self._expired = expired
+        self._returned: list[str] = []
+
+    def call(self, fn_name: str, args: dict[str, object]) -> object:
+        try:
+            result = self._bridge.call(fn_name, args)
+        except (ParkExecutionError, AbortPassError):
+            raise
+        except Exception:
+            self._check()
+            raise
+        if fn_name == "tools.call":
+            shown = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+            if len(shown) > _LISTED_RESULT_CHARS:
+                shown = shown[:_LISTED_RESULT_CHARS] + "...[truncated]"
+            name = str(args.get("name"))[:_LISTED_NAME_CHARS]
+            self._returned.append(f"{name} -> {shown}")
+        self._check()
+        return result
+
+    def _check(self) -> None:
+        if not self._expired():
+            return
+        error = "deadline passed during a host call; the script was stopped"
+        if self._returned:
+            error += (
+                ". Tool calls that had returned, so check before you repeat one: "
+                f"{'; '.join(self._returned)}"
+            )
+        raise DeadlinePassedError(error)
+
+
 class MontySandboxSession:
     """One disposable Monty session opened by MontySandbox.open()."""
 
-    def __init__(self, context: SandboxContext, max_stdout_bytes: int) -> None:
+    def __init__(
+        self,
+        context: SandboxContext,
+        max_stdout_bytes: int,
+        expired: Callable[[], bool] | None = None,
+    ) -> None:
         """Store context and output cap; the worker pool opens on enter."""
         self._context = context
+        self._expired = expired
         self._max_stdout_bytes = max_stdout_bytes
         self._pool: Monty | None = None
         self._closed = False
@@ -510,6 +555,8 @@ class MontySandboxSession:
     ) -> SandboxResult:
         """Execute code in a fresh Monty VM, or resume a parked snapshot."""
         self._require_open()
+        if self._expired is not None:
+            bridge = _DeadlineBridge(bridge, self._expired)
         if _inherited_runtime():
             return execute_in_helper(
                 self._context,
@@ -524,44 +571,59 @@ class MontySandboxSession:
             raise RuntimeError(msg)
         output_buffer = _CapturedOutput(self._max_stdout_bytes)
         try:
-            limits = _monty_limits(self._context.limits)
-            external_modules = _build_external_modules(self._context.host_functions)
-            os_policy = _os_policy(self._context)
-            with self._pool.checkout(
-                limits=limits,
-                external_modules=external_modules,
-                os_policy=os_policy,
-                print_flush_interval=0,
-            ) as session:
-                if state_blob is not None:
-                    state = session.load_snapshot(state_blob, print_callback=output_buffer.feed)
-                else:
-                    source = _prepend_imports(code, external_modules)
-                    state = session.feed_start(source, print_callback=output_buffer.feed)
-                final_state, parked = _run_snapshot_loop(
-                    state,
-                    bridge,
-                    frozenset(self._context.host_functions),
-                )
-                if parked is not None:
-                    return parked.model_copy(update={"stdout": output_buffer.render()})
-                if not isinstance(final_state, MontyComplete):
-                    msg = f"unexpected final sandbox state: {type(final_state).__name__}"
-                    raise TypeError(msg)
-                try:
-                    output = _to_json_value(final_state.output)
-                except TypeError as exc:
-                    return Failed(
-                        error=f"sandbox output is not JSON-serializable: {exc}",
-                        stdout=output_buffer.render(),
-                    )
-                return Completed(output=output, stdout=output_buffer.render())
+            return self._run_pass(self._pool, code, bridge, state_blob, output_buffer)
         except AbortPassError:
             raise
+        except DeadlinePassedError as exc:
+            return Failed(error=str(exc), stdout=output_buffer.render())
         except MontyCrashedError as exc:
             return Failed(error=_format_monty_error(exc), stdout=output_buffer.render())
         except MontyError as exc:
             return Failed(error=_format_monty_error(exc), stdout=output_buffer.render())
+
+    def _run_pass(
+        self,
+        pool: Monty,
+        code: str,
+        bridge: HostBridge,
+        state_blob: bytes | None,
+        output_buffer: _CapturedOutput,
+    ) -> SandboxResult:
+        """Run or resume the script on a checked-out worker."""
+        limits = _monty_limits(self._context.limits)
+        external_modules = _build_external_modules(self._context.host_functions)
+        os_policy = _os_policy(self._context)
+        with pool.checkout(
+            limits=limits,
+            external_modules=external_modules,
+            os_policy=os_policy,
+            print_flush_interval=0,
+        ) as session:
+            if state_blob is not None:
+                state = session.load_snapshot(state_blob, print_callback=output_buffer.feed)
+            else:
+                if external_modules:
+                    # A feed of its own, so that errors name the script's own lines.
+                    session.feed_run(f"import {', '.join(sorted(external_modules))}")
+                state = session.feed_start(code, print_callback=output_buffer.feed)
+            final_state, parked = _run_snapshot_loop(
+                state,
+                bridge,
+                frozenset(self._context.host_functions),
+            )
+            if parked is not None:
+                return parked.model_copy(update={"stdout": output_buffer.render()})
+            if not isinstance(final_state, MontyComplete):
+                msg = f"unexpected final sandbox state: {type(final_state).__name__}"
+                raise TypeError(msg)
+            try:
+                output = _to_json_value(final_state.output)
+            except TypeError as exc:
+                return Failed(
+                    error=f"sandbox output is not JSON-serializable: {exc}",
+                    stdout=output_buffer.render(),
+                )
+            return Completed(output=output, stdout=output_buffer.render())
 
 
 class MontySandbox:
@@ -587,4 +649,15 @@ class MontySandbox:
 
     def open(self, context: SandboxContext) -> AbstractContextManager[MontySandboxSession]:
         """Open a disposable session exposing context.host_functions."""
-        return MontySandboxSession(_resolve_deadline(context, self._now), self._max_stdout_bytes)
+        expired = None
+        if context.deadline_at is not None:
+            deadline = datetime.fromisoformat(context.deadline_at)
+
+            def expired() -> bool:
+                return self._now() >= deadline
+
+        return MontySandboxSession(
+            _resolve_deadline(context, self._now),
+            self._max_stdout_bytes,
+            expired,
+        )

@@ -250,9 +250,7 @@ def test_without_a_deadline_the_model_is_called_without_one() -> None:
     assert model.deadlines == [None]
 
 
-def _openrouter(
-    status: int, calls: list[httpx.Request], sleeps: list[float], now: datetime
-) -> OpenRouterClient:
+def _openrouter(status: int, calls: list[httpx.Request], now: datetime) -> OpenRouterClient:
     def respond(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         return httpx.Response(status, json={"error": {"message": "busy"}})
@@ -260,9 +258,7 @@ def _openrouter(
     return OpenRouterClient(
         httpx.Client(transport=httpx.MockTransport(respond)),
         api_key="k",
-        max_retries=3,
         retry_base_delay_s=10.0,
-        sleep=sleeps.append,
         now=lambda: now,
     )
 
@@ -272,24 +268,32 @@ def _request() -> ChatRequest:
 
 
 def test_openrouter_does_not_sleep_past_the_deadline() -> None:
-    now = datetime(2026, 12, 23, tzinfo=UTC)
+    clock = FixedClock(datetime(2026, 12, 23, tzinfo=UTC))
     calls: list[httpx.Request] = []
-    sleeps: list[float] = []
-    client = _openrouter(503, calls, sleeps, now)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(503, json={"error": {"message": "busy"}})
+
+    client = OpenRouterClient(
+        httpx.Client(transport=httpx.MockTransport(respond)),
+        api_key="k",
+        retry_base_delay_s=10.0,
+        sleep=clock.advance,
+        now=clock.now,
+    )
+    deadline = clock.now() + timedelta(seconds=3)
     with pytest.raises(ModelCallError) as caught:
-        client.complete(_request(), deadline_at=now + timedelta(seconds=5))
+        client.complete(_request(), deadline_at=deadline)
     assert caught.value.retryable
     assert len(calls) == 1
-    assert sleeps == []
-    with pytest.raises(ModelCallError):
-        client.complete(_request(), deadline_at=now + timedelta(seconds=15))
-    assert sleeps == [10.0]
+    assert clock.now() == deadline
 
 
 def test_openrouter_does_not_call_after_the_deadline_and_bounds_the_wait() -> None:
     now = datetime(2026, 12, 23, tzinfo=UTC)
     calls: list[httpx.Request] = []
-    client = _openrouter(200, calls, [], now)
+    client = _openrouter(200, calls, now)
     with pytest.raises(ModelCallError):
         client.complete(_request(), deadline_at=now)
     assert calls == []

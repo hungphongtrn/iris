@@ -3,7 +3,7 @@
 This directory is the Python implementation of the language-agnostic iris spec in
 [`../../spec/`](../../spec/). Run every command below from `examples/iris-py/`.
 
-> **Status: beta, v0.4.1.** 1168 tests pass, including every conformance vector in `../../spec/conformance/`.
+> **Status: beta, v0.5.0.** 1389 tests pass, including every conformance vector in `../../spec/conformance/`.
 
 What iris is and why it is built this way: [the root README](../../README.md) and
 [DECISIONS.md](../../DECISIONS.md). This implementation uses Pydantic v2 models for
@@ -17,6 +17,7 @@ format for model calls, and AWS Lambda as the host.
 - Measurements and AWS sizing: [PERFORMANCE.md](PERFORMANCE.md)
 - `iris/core/` is frozen with the spec: change it only with a real failure trace (see the root
   [DECISIONS.md](../../DECISIONS.md), "Changing the spec").
+
 ## Architecture
 
 ```text
@@ -171,6 +172,21 @@ it.
   arrives (first piece at once, then at most about every 0.2 s; constructor setting
   `commit_interval_s`). Poll `read_stream` to show it. Once text was handed over, the client does
   not retry the call by itself.
+- **A busy model.** The client waits and sends the same request again, for up to `busy_limit_s`
+  (constructor setting, default 300 s; 0 never waits), with growing, partly random pauses of at most 15 s
+  or as long as `Retry-After` asks. Busy means no connection, HTTP 408, 409, 429 or 5xx, or such an error
+  inside a 200 reply. A request that was sent and got no whole reply may be billed, so it is tried at
+  most three times. A wrong key, an empty balance and any other 4xx fail at once. At the deadline the run
+  pauses and continues in the next invocation. Each such pause uses one of the turn's `restart_limit`
+  attempts (default 3), so a model that stays busy through three invocations fails the run. Call
+  `drive()` with a `deadline_at`: without one the lease lasts 300 s (SPEC §5.1), and a wait of
+  `busy_limit_s` plus a slow reply can outlast it.
+- **Prompt cache.** For Claude models the client marks two content blocks with `cache_control`: the system
+  prompt and the last message before the reply. Everything before the marker stays the same from call to
+  call. `anthropic_cache=False` turns it off.
+- **System prompt.** A changed `DriveDeps.system_prompt` is taken up by the next message of an open session,
+  never by a run under way. It costs one uncached request, so change it rarely. `None` (the default) keeps
+  what a session has. `frozen_system_prompt=True` keeps the prompt each session has.
 - **Interrupt.** `op: cancel` sets the run's cancel flag (`Journal.request_cancel`, which needs no
   lease; Postgres keeps it in the `cancel_requests` table) and then delivers `cancel`. A running
   invocation sees the flag, stops the model call and ends the run as cancelled. If the session is
@@ -246,9 +262,10 @@ at this boundary (bounded length, conservative charset, no NUL/control character
 | `IRIS_AGENT` | Agent package exposing `build_agent(context)` (default `examples.sap_agent`) |
 | `IRIS_ARTIFACTS_BUCKET` / `IRIS_ARTIFACT_DIR` | S3 artifact bucket or local disk directory |
 | `IRIS_SCHEDULER_MODE` | `recording` (local) or `eventbridge` (`IRIS_EB_TARGET_ARN`, `IRIS_EB_ROLE_ARN`, `IRIS_EB_SCHEDULE_GROUP`, optional `IRIS_EB_DLQ_ARN`) |
+| `IRIS_FROZEN_SYSTEM_PROMPT` | `1` keeps each session on the system prompt it has (default off: the next message takes up a changed prompt) |
 | `IRIS_APPROVAL_TTL_S`, `IRIS_DEADLINE_MARGIN_MS` | Approval expiry TTL and deadline safety margin |
 | `IRIS_MAX_CLOCK_SKEW_MS` | Largest clock difference between workers and the journal to tolerate (default 2000). The lease outlives `deadline_at` by `IRIS_DEADLINE_MARGIN_MS` + this + 1 s, so it expires after Lambda's hard kill (SPEC §5.11) |
-| `IRIS_COMPACT_ENABLED`, `IRIS_COMPACT_TOKEN_THRESHOLD`, `IRIS_COMPACT_MAX_SUMMARY_CHARS` | Default compaction policy (on by default; threshold is projected tokens, ~chars/4) |
+| `IRIS_COMPACT_ENABLED`, `IRIS_COMPACT_TOKEN_THRESHOLD`, `IRIS_COMPACT_MAX_SUMMARY_CHARS` | Default compaction policy: on; from 48,000 projected tokens (~chars/4), only when a run is about to start; a summary of at most 24,000 characters. Unanswered user messages are kept as they are. A low threshold costs money: every compaction throws the provider's prompt cache away |
 | `IRIS_PRINCIPAL_MAP` | JSON IAM-caller-ARN glob -> `{"tenant_id", "scopes", "actor_id"}` mapping for proxy identity |
 | `IRIS_TRUST_BODY_PRINCIPAL` | Dev-only: `1` trusts the principal in the body of proxy events (default off) |
 | `IRIS_RETRY_AFTER_MS` | Retry hint returned with retryable 409/503 responses |
@@ -285,6 +302,8 @@ Choices specific to this implementation (the spec does not require them):
   forked child, `MontySandbox` runs each pass in an exec'd helper interpreter with host calls
   proxied over a pipe (about 127 ms once per helper). Lambda never forks. Always run the test
   suite under `timeout` with `-o faulthandler_timeout=120`.
+- **Doubles in `jsonb`.** Postgres writes `1e21` as an integer, which would come back as another type,
+  so the journal writes large doubles with a fraction (`1000000000000000000000.0`).
 - **Postgres.** One table per concern with `(session_id, offset)` primary keys, ready for hash
   partitioning by session. The adapter sets no session state and uses no prepared statements, so
   it works behind RDS Proxy. Its connection pool is fork-safe. Fork segments are read with

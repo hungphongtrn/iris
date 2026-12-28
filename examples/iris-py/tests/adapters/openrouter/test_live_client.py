@@ -86,6 +86,7 @@ def _handler(server: SlowServer) -> type[BaseHTTPRequestHandler]:
                     time.sleep(server.gap_s)
                 self._event({"choices": [{"index": 0, "delta": {"content": piece}}]})
             server.finished.set()
+            self._event({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
             self._event({"choices": [], "usage": {"prompt_tokens": 1, "cost": 0.5}})
             self.wfile.write(b"data: [DONE]\n\n")
 
@@ -121,14 +122,18 @@ def http() -> Iterator[httpx.Client]:
 
 
 def _client(
-    server: SlowServer, http: httpx.Client, *, commit_interval_s: float = 0.2, max_retries: int = 2
+    server: SlowServer,
+    http: httpx.Client,
+    *,
+    commit_interval_s: float = 0.2,
+    busy_limit_s: float = 300.0,
 ) -> OpenRouterClient:
     return OpenRouterClient(
         http,
         api_key="k",
         base_url=server.url,
         commit_interval_s=commit_interval_s,
-        max_retries=max_retries,
+        busy_limit_s=busy_limit_s,
     )
 
 
@@ -322,7 +327,9 @@ def test_an_error_in_a_200_json_reply_is_raised(
 
     server.script = reply
     with pytest.raises(ModelCallError, match=match) as raised:
-        _client(server, http).complete(_REQUEST.model_copy(update={"stream": stream}))
+        _client(server, http, busy_limit_s=0).complete(
+            _REQUEST.model_copy(update={"stream": stream})
+        )
 
     assert raised.value.retryable is retryable
     assert raised.value.raw_request is not None

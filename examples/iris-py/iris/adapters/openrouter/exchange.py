@@ -23,7 +23,7 @@ _OPENED = (".connect_tcp.complete", ".connect_unix_socket.complete", ".start_tls
 class Exchange:
     """A POST in flight.
 
-    `take()` yields, in order: `("head", (status, retry_after, whole))`, then `("line", str)`
+    `take()` yields, in order: `("head", (status, headers, whole))`, then `("line", str)`
     per line of a successful streamed reply or one `("body", bytes)`, then `("end", None)`.
     `whole` marks a successful reply that says it is one JSON document, streamed or not.
     `("error", exception)` ends the exchange instead, wherever it failed.
@@ -91,8 +91,7 @@ class Exchange:
                 kind = response.headers.get("content-type", "").partition(";")[0]
                 ok = status < _HTTP_CLIENT_ERROR
                 whole = ok and kind.strip().lower() == "application/json"
-                retry_after = response.headers.get("retry-after")
-                self._items.put(("head", (status, retry_after, whole)))
+                self._items.put(("head", (status, response.headers, whole)))
                 if self._lines and ok and not whole:
                     for line in response.iter_lines():
                         self._items.put(("line", line))

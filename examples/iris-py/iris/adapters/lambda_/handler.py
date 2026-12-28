@@ -189,7 +189,7 @@ def _drive_and_page(  # noqa: PLR0913  # explicit response envelope inputs
     outcome = drive(
         session_id,
         drive_input,
-        runtime.drive_deps(),
+        runtime.drive_deps(deadline_at),
         effective_budget,
         deadline_at,
     )
