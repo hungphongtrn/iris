@@ -7,8 +7,8 @@ inject `httpx.MockTransport`) or `IRIS_ALLOW_NETWORK=1` is set.
 Wire behavior:
   - request body is exactly `ChatRequest.model_dump(mode="json", exclude_none=True)`
     serialized with sorted keys and compact separators for stable prompt caches;
-  - for Anthropic/Claude models, which cache only on request, the body also asks for
-    prompt caching of the whole history (`anthropic_cache=False` turns it off);
+  - for Anthropic/Claude models, which cache only on request, the body marks the end of
+    the system prompt and of the history (`anthropic_cache=False` turns it off);
   - streaming SSE is aggregated into a `ChatResponse`, with `ModelTextDelta`
     events (and `ModelGenerationAborted` on mid-stream EOF/errors) returned in
     `ModelResult.events` or `ModelCallError.events`;
@@ -31,6 +31,7 @@ import json
 import math
 import os
 import random as _random
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -73,6 +74,7 @@ MAX_RETRY_DELAY_S = 15.0
 _RETRY_AFTER_JITTER_S = 0.5
 _MAX_DOUBLINGS = 30
 _MAX_BROKEN_TRIES = 3
+_CLAUDE_WORD = re.compile(r"(?<![a-z])claude(?![a-z])")
 DEFAULT_COMMIT_INTERVAL_S = 0.2
 _POLL_S = 0.1
 _CANCEL_POLL_S = 0.5
@@ -82,12 +84,34 @@ _HTTP_CLIENT_ERROR = 400
 def _is_anthropic_model(model: str) -> bool:
     """Return True when the model id routes to an Anthropic Claude model."""
     lowered = model.lower()
-    return lowered.startswith("anthropic/") or "claude" in lowered
+    return lowered.startswith("anthropic/") or _CLAUDE_WORD.search(lowered) is not None
 
 
 def _add_anthropic_cache_control(body: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of body that asks for caching up to its last message."""
-    return {**body, "cache_control": {"type": "ephemeral"}}
+    """Mark the end of the system prompt and of the history, on content blocks.
+
+    Every message that could carry a marker goes out in block form, marked or not, so that
+    from call to call only the marker moves. The first one is shared between sessions.
+    """
+    messages: list[dict[str, Any]] = []
+    marked: list[dict[str, Any]] = []
+    for message in body["messages"]:
+        text = message.get("content")
+        if message["role"] == "assistant" or not isinstance(text, str) or not text.strip():
+            messages.append(message)
+            continue
+        block = {"type": "text", "text": text}
+        if message["role"] == "system" and not marked:
+            marked.append(block)
+        messages.append({**message, "content": [block]})
+    last = next(
+        (m["content"][0] for m in reversed(messages) if isinstance(m.get("content"), list)), None
+    )
+    if last is not None:
+        marked.append(last)
+    for block in marked:
+        block["cache_control"] = {"type": "ephemeral"}
+    return {**body, "messages": messages}
 
 
 def _encode_body(body: dict[str, Any]) -> bytes:
