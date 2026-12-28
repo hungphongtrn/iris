@@ -305,6 +305,56 @@ Yes, 0.4.0 breaks:
 - **Breaking.** No. The new field is optional; the wire `v` and existing journals are unchanged. A
   0.4.0 client keeps working but does not meet the new default.
 
+### Fixes to the reference after 0.4.1
+
+The spec text and `schema.json` are unchanged; three vectors are new. The faults were met in real
+deployments of iris, then reproduced against the Python reference at v0.4.1. Every test named here
+fails on that version.
+
+- **A host call's error could get lost (§3.3, §5.4).** A script that caught a store error in `try` and
+  called again ran an unsafe tool twice, and the turn ended as done. A sandbox that swallowed a
+  divergence, a park or a cancel had the same effect. The bridge now remembers the first error, repeats
+  it for every later call, and closes with the script; that error outranks what the script or the
+  sandbox made of it. What a model hook raised, for example a lost lease, outranks what the client
+  did with it, and a failed lease release never replaces the outcome
+  (`tests/core/test_raised_errors.py`).
+
+  ```text
+  before  pay ran 2 times, turn.done
+  after   pay ran 1 time, the store error reaches the host; redelivered: step.unconfirmed
+  ```
+
+- **Only budgets end a run (§5.3).** The reference stopped after 1,000 rounds, a limit the spec does not
+  have, and wrote nothing, so the run stayed open. The limit is gone. A round that appends nothing would
+  repeat for ever, so it fails the run with `turn.failed` ("drive stalled").
+- **A retried call whose tool is gone (§5.5)** got a second `step.started` that was never completed. It is
+  now answered first. Vector: `a_tool_removed_before_its_wake_is_answered_without_a_new_start`.
+- **Nothing is converted on the way in (§2.8, §4.4).** The tool name `123` ran the tool "123", `NaN`
+  passed as JSON, `"yes"` approved a call, and an object with the keys `1` and `"1"` lost one of
+  them. All are refused. Vector: `execute_arguments_with_nan_or_an_infinity_are_not_json`.
+- **A replay sees what the first pass saw (§5.5).** Postgres `jsonb` returned the double `1e21` as an
+  integer, so an approved call with that argument ended as `replay_diverged` and never ran; it also
+  reorders object keys, so a script that took the first key of a result diverged. Doubles are now
+  written so that they stay doubles, and a script gets every tool result with its keys in canonical
+  order, the first time too. Vector: `an_approved_call_with_a_large_double_runs_once`.
+- **Host defaults.** The model client gave up on a busy service within seconds; it now waits up to 5
+  minutes within the deadline, pauses the run at the deadline, and fails at once when waiting cannot
+  help. The Lambda host compacted from 2,000 tokens at any moment, even before a session's first
+  request, and dropped the user's last words and all tool results; it now compacts from 48,000 tokens,
+  only when a run is about to start, and keeps both.
+- **Cache markers.** The request-level `cache_control` is replaced by two block markers, on the system
+  prompt and on the last message. Some providers behind a router refuse the request-level field, and it
+  gave a second session nothing of the shared prompt. Two sessions of four turns each, Claude Haiku:
+
+  ```text
+  request-level  input 92880  cached 67044 (72%)  cost $0.004378
+  two markers    input 92880  cached 76424 (82%)  cost $0.003206
+  ```
+
+- **Breaking, reference only.** `OpenRouterClient(max_retries=...)` is now `busy_limit_s=...` (seconds, 0
+  never waits) and `DEFAULT_MAX_RETRIES` is `DEFAULT_BUSY_LIMIT_S`. `MAX_ITERATIONS` is gone. Journals
+  need no migration.
+
 ## Road to 1.0
 
 The spec is not reopened by review. Between releases a change needs a real trace or a
@@ -432,6 +482,12 @@ Accepted on purpose; each is fixed only if a real trace shows it.
   hands over; a client may join pieces.
 - **Hot sessions.** One writer per session and no queue: a session does at most one turn at a
   time, and contending callers retry with backoff.
+- **Computing after a slow host call can pass the deadline** in the Python reference. Monty's time limit
+  counts only the script's own computing and is fixed when the pass starts. A script is stopped when a
+  host call returns after `deadline_at`, but if the call returned just before, the computing that follows
+  can overrun by at most the time spent in host calls, and never by more than the 5 s limit.
+- **Very long integers.** The Python reference refuses integers of more than 4,300 digits as invalid
+  values, the language's own limit.
 - **Unreadable snapshots fail the pass.** A sandbox that cannot decode a `state_blob` may
   return `Failed` instead of replaying from the start (§3.3); the Python reference does.
 - **Lease expiry instant** is unspecified: whether a lease is still held at exactly

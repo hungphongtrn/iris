@@ -65,7 +65,14 @@ type and let the sandbox adapter, not the loop, interpret it:
   bridge returns `{ok:true,value} | {ok:false,signal}`. If your sandbox must unwind script code,
   throw a private class and catch it at the host-call boundary, never in script-visible code.
 
-Whatever you choose, script code must never observe either signal (SPEC §2.7). Real storage errors
+Whatever you choose, script code must never observe either signal (SPEC §2.7), and neither a script nor
+a sandbox may make one disappear. `JournalBridge` therefore remembers the first error any host call
+raised, including storage errors, and repeats it for every later call. `_run_script` closes the bridge
+when the script is over and raises that error whatever the sandbox returned; only a `Parked` result for
+a park is kept, for its snapshot. `LiveGeneration` does the same for the model hooks `on_text` and
+`cancelled`. Without this, a script that catches a storage error can run an unsafe tool twice.
+
+Real storage errors
 (`ConflictError`, `LeaseError`, `IdempotentReplayError`) are also exceptions in Python, caught once
 in `drive()`: the first two map to `SessionBusy`, the third to a raised `JournalIntegrityError`
 (SPEC §5.1 step 4); use a `Result`/typed error from the journal port.
@@ -83,6 +90,9 @@ journal. It carries:
 | `anchor`, `anchor_index` | Latest compaction record and its position, if any. |
 | `tracker: _StateTracker` | Folds records into `_State` (open run, active park, announced manifest, run counters). `update(records)` is incremental. |
 | `principals`, `call_seq`, `system_prompt` | Lazily filled caches. `call_seq` is the next tool-call id number. |
+
+`_run_loop` has no round limit: budgets end a run. A round that appends nothing fails it with
+`turn.failed` ("drive stalled"), since it would repeat for ever.
 
 Lifecycle: acquire lease → read from latest compaction → build `SessionLog` → build tracker/state →
 `_fork_refusal` / `_close_inherited_run` (a fork's inherited run, SPEC §5.8) → dispatch the input → `_run_loop` → release
@@ -116,9 +126,16 @@ A serde derive or a zod schema gives you shapes only. You must also replicate:
    value, and compute the mark from the value *as received*, before replacement.
 5. **Strict numbers.** `allow_inf_nan=False`; the canonical encoder separately rejects non-finite
    floats and non-JSON values (`json_value`, nesting limit 128).
+   Booleans are strict where they decide something (`ApprovalDecision.approved`), object keys must be
+   strings, and `NaN` and the infinities in model-written JSON are refused (`json.loads` accepts them).
 6. **Bytes as base64** in JSON (`ser_json_bytes`, `val_json_bytes`): state blobs are base64 on the wire.
 7. **Defaults and optional fields.** `spec/schema.json`, not the Python defaults, is authoritative. Timestamps are serialized by
    `format_timestamp` (RFC 3339 UTC with `Z`).
+
+8. **Values that change in the store.** A replay must give the script what the first pass gave it. Check
+   that your store keeps a double a double (`1e21`; JSON parsers and `jsonb` may turn it into an integer)
+   and an integer exact. Key order and `-0.0` do not survive most stores, so `canonical_order` fixes both
+   before a tool result reaches the script, the first time and on replay.
 
 ## 5. Required versus reference-only
 
