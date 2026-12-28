@@ -339,6 +339,9 @@ class JournalBridge(HostBridge):
         self._visited: set[str] = set()
         self.failure: Exception | None = None
         """The ArtifactStore error behind an ABORT_ARTIFACT abort, for drive to re-raise."""
+        self.raised: BaseException | None = None
+        """What the first failed host call raised; it ends the pass, whoever caught it."""
+        self._closed = False
 
     @property
     def visited(self) -> set[str]:
@@ -354,10 +357,29 @@ class JournalBridge(HostBridge):
 
     @override
     def call(self, fn_name: str, args: dict[str, object]) -> object:
-        """Serve one host call: discovery reads directly, tools.call through replay."""
-        if fn_name == "tools.call":
-            return self._tool_call(str(args.get("name", "")), _mapping(args.get("args")))
-        return self._discovery(fn_name, args)
+        """Serve one host call: discovery reads directly, tools.call through replay.
+
+        Once a call has raised, every later one raises the same and does nothing else.
+
+        Raises:
+            RuntimeError: The bridge is closed.
+        """
+        if self._closed:
+            msg = "the execute pass is over"
+            raise RuntimeError(msg)
+        if self.raised is not None:
+            raise self.raised
+        try:
+            if fn_name == "tools.call":
+                return self._tool_call(str(args.get("name", "")), _mapping(args.get("args")))
+            return self._discovery(fn_name, args)
+        except BaseException as exc:
+            self.raised = exc
+            raise
+
+    def close(self) -> None:
+        """Take no more calls: the script is over."""
+        self._closed = True
 
     def _discovery(self, fn_name: str, args: dict[str, object]) -> object:
         """Serve a non-journaled discovery host function from registry/artifacts.

@@ -115,6 +115,7 @@ from iris.core.types import (
     RuntimeUpdate,
     SafeStr,
     SandboxContext,
+    SandboxResult,
     Sanitizing,
     SessionBusy,
     SessionCreated,
@@ -492,7 +493,8 @@ def drive(
     except LeaseError:
         return SessionBusy(session_id=session_id, reason="lease_lost")
     finally:
-        with contextlib.suppress(LeaseError):
+        # Callers treat release errors as benign (SPEC §3.1): the lease expires by itself.
+        with contextlib.suppress(Exception):
             deps.journal.release_lease(session_id, token)
 
 
@@ -1878,15 +1880,7 @@ def _execute_pass(d: _Drive, state: _State, pending: _PendingCall) -> Outcome | 
         crash=d.deps.crash_hook,
     )
     try:
-        with d.deps.sandbox.open(
-            SandboxContext(
-                session_id=d.session_id,
-                host_functions=DEFAULT_HOST_FUNCTIONS,
-                limits=ExecLimits(),
-                deadline_at=None if d.deadline_at is None else format_timestamp(d.deadline_at),
-            )
-        ) as sandbox_session:
-            result = sandbox_session.execute(code, bridge, state_blob)
+        result = _run_script(d, bridge, code, state_blob)
     except AbortPassError as exc:
         if exc.reason == ABORT_ARTIFACT and bridge.failure is not None:
             raise bridge.failure from exc
@@ -1901,6 +1895,35 @@ def _execute_pass(d: _Drive, state: _State, pending: _PendingCall) -> Outcome | 
         _append_failed_pass(d, call.id, content, bridge.next_index, result)
         return None
     return _park_approval(d, result.model_copy(update={"stdout": stdout}), call)
+
+
+def _run_script(d: _Drive, bridge: JournalBridge, code: str, blob: bytes | None) -> SandboxResult:
+    """Run the script; what a host call raised outranks what the sandbox made of it.
+
+    Only a sandbox that itself reports `Parked` for a park keeps its result, and with it
+    its snapshot.
+    """
+    context = SandboxContext(
+        session_id=d.session_id,
+        host_functions=DEFAULT_HOST_FUNCTIONS,
+        limits=ExecLimits(),
+        deadline_at=None if d.deadline_at is None else format_timestamp(d.deadline_at),
+    )
+    result: SandboxResult | None = None
+    try:
+        with d.deps.sandbox.open(context) as sandbox_session:
+            try:
+                result = sandbox_session.execute(code, bridge, blob)
+            finally:
+                bridge.close()
+    except Exception:
+        if bridge.raised is None:
+            raise
+    stopped = bridge.raised
+    parked = isinstance(stopped, ParkExecutionError) and isinstance(result, Parked)
+    if stopped is None or parked:
+        return cast("SandboxResult", result)
+    raise stopped
 
 
 def _parse_code(call: ToolCall) -> str | None:
