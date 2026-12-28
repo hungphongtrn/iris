@@ -11,14 +11,18 @@ Two implementations keep compaction safe in every mode:
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, cast
 
 from iris.core.errors import ModelCallError
 from iris.core.types import ChatMessage, ChatRequest
 
 if TYPE_CHECKING:
-    from iris.core.protocols import ModelClient
+    from collections.abc import Callable
+
+    from iris.core.protocols import ModelClient, ModelResult
 
 DEFAULT_MAX_SUMMARY_CHARS = 4000
 """Cap on the summary text prepended after compaction."""
@@ -77,6 +81,10 @@ def _tail_lines(
     return lines
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 @dataclass(frozen=True, slots=True)
 class DeterministicSummarizer:
     """Deterministic, model-free summary messages (wire-valid by construction)."""
@@ -102,6 +110,18 @@ class ModelSummarizer:
     model_id: str
     max_chars: int = DEFAULT_MAX_SUMMARY_CHARS
     fallback: DeterministicSummarizer = field(default_factory=DeterministicSummarizer)
+    deadline_at: datetime | None = None
+    """The invocation's deadline, when it has one."""
+    now: Callable[[], datetime] = _utc_now
+
+    def _complete(self, request: ChatRequest) -> ModelResult:
+        """Call the model, leaving the run's own call at least half of the time left."""
+        complete = self.model.complete
+        if self.deadline_at is None or "deadline_at" not in inspect.signature(complete).parameters:
+            return complete(request)
+        now = self.now()
+        halfway = now + (self.deadline_at - now) / 2
+        return cast("Callable[..., ModelResult]", complete)(request, deadline_at=halfway)
 
     def summarize(self, messages: list[ChatMessage]) -> list[ChatMessage]:
         """Ask the model for a summary; fall back deterministically on failure."""
@@ -117,7 +137,7 @@ class ModelSummarizer:
             ],
         )
         try:
-            result = self.model.complete(request)
+            result = self._complete(request)
         except ModelCallError:
             return self.fallback.summarize(messages)
         choice = result.response.choices[0] if result.response.choices else None

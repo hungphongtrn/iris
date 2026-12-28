@@ -136,7 +136,7 @@ def make_memory_runtime(  # noqa: PLR0913  # test factory with keyword-only opti
         transport = build_mock_transport(settings)
         http = httpx.Client(transport=transport)
         actual_model = OpenRouterClient(
-            http, api_key="sk-test", max_retries=0, now=actual_clock.now
+            http, api_key="sk-test", busy_limit_s=0, now=actual_clock.now
         )
     return Runtime(
         journal=journal,

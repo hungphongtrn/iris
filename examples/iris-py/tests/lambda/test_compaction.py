@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from lambda_helpers import drive, make_memory_runtime, user_input
 
 from iris.adapters.lambda_.summarizer import DeterministicSummarizer, ModelSummarizer
-from iris.adapters.memory import MockModelClient
+from iris.adapters.memory import FixedClock, MockModelClient, chat_response
 from iris.core.errors import ModelCallError
 from iris.core.loop import TokenThresholdPolicy
-from iris.core.types import ChatMessage, CompactionRecord, FunctionCall, ToolCall
+from iris.core.types import ChatMessage, ChatRequest, CompactionRecord, FunctionCall, ToolCall
+
+if TYPE_CHECKING:
+    from iris.core.protocols import ModelResult
 
 
 def test_deterministic_summary_is_wire_valid() -> None:
@@ -65,3 +70,31 @@ def test_drive_compacts_and_continues_when_the_policy_triggers() -> None:
     assert compactions
     assert compactions[-1].summary_messages
     assert all(message.role == "system" for message in compactions[-1].summary_messages)
+
+
+class _DeadlineModel:
+    """Answers every call and notes the deadline each one was given."""
+
+    def __init__(self) -> None:
+        self.deadlines: list[datetime | None] = []
+
+    def complete(self, request: ChatRequest, deadline_at: datetime | None = None) -> ModelResult:
+        self.deadlines.append(deadline_at)
+        return MockModelClient([chat_response(content="ok")]).complete(request)
+
+
+def test_the_summary_is_given_half_of_the_time_left() -> None:
+    clock = FixedClock(datetime(2026, 12, 23, tzinfo=UTC))
+    model = _DeadlineModel()
+    runtime = replace(
+        make_memory_runtime(clock=clock, model=model),
+        compaction_policy=TokenThresholdPolicy(threshold=1),
+        summarizer=ModelSummarizer(model=model, model_id="mock/model"),
+    )
+    for turn in range(2):
+        response = drive(runtime, "sess-half", user_input(f"turn {turn}"), remaining_ms=65_000)
+        assert response["ok"] is True, response
+
+    # The margin leaves 60 s: half for a summary, all of it for the run's own call.
+    half, whole = (clock.now() + timedelta(seconds=seconds) for seconds in (30, 60))
+    assert set(model.deadlines) == {half, whole}

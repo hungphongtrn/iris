@@ -81,7 +81,7 @@ def _client(
     *,
     sleep: Callable[[float], None] | None = None,
     anthropic_cache: bool = False,
-    max_retries: int = 2,
+    busy_limit_s: float = 300.0,
     retry_base_delay_s: float = 0.25,
 ) -> OpenRouterClient:
     http = httpx.Client(transport=transport)
@@ -90,7 +90,8 @@ def _client(
         api_key=API_KEY,
         sleep=sleep,
         anthropic_cache=anthropic_cache,
-        max_retries=max_retries,
+        random=lambda: 1.0,
+        busy_limit_s=busy_limit_s,
         retry_base_delay_s=retry_base_delay_s,
     )
 
@@ -366,7 +367,7 @@ def test_429_retries_with_retry_after_header() -> None:
     result = client.complete(_request())
 
     assert result.response.choices[0].message.content == "recovered"
-    assert sleeps == [0.75]
+    assert sleeps == [0.5, 0.5, 0.25]
     assert len(server.requests) == 2
 
 
@@ -382,21 +383,18 @@ def test_5xx_exponential_backoff_then_success() -> None:
     assert len(server.requests) == 3
 
 
-def test_5xx_retries_exhausted_raises_retryable_error() -> None:
+def test_5xx_past_the_busy_limit_raises_an_error_not_to_be_retried() -> None:
     sleeps: list[float] = []
-    server = MockOpenRouter(
-        [
-            ErrorStep(status_code=500, message="boom"),
-            ErrorStep(status_code=500, message="boom"),
-            ErrorStep(status_code=500, message="boom"),
-        ]
+    server = MockOpenRouter([ErrorStep(status_code=500, message="boom")] * 3)
+    client = _client(
+        server.transport(), sleep=sleeps.append, retry_base_delay_s=0.1, busy_limit_s=0.35
     )
-    client = _client(server.transport(), sleep=sleeps.append, retry_base_delay_s=0.1)
+    # The clock stands still here, so each pause alone is held against the limit.
     with pytest.raises(ModelCallError) as exc_info:
         client.complete(_request())
 
     error = exc_info.value
-    assert error.retryable is True
+    assert error.retryable is False
     assert "500" in str(error)
     assert "boom" in str(error)
     assert sleeps == [0.1, 0.2]
@@ -417,10 +415,10 @@ def test_400_is_not_retried() -> None:
     assert len(server.requests) == 1
 
 
-def test_max_retries_zero_fails_immediately() -> None:
+def test_busy_limit_zero_fails_immediately() -> None:
     sleeps: list[float] = []
     server = MockOpenRouter([ErrorStep(status_code=429)])
-    client = _client(server.transport(), sleep=sleeps.append, max_retries=0)
+    client = _client(server.transport(), sleep=sleeps.append, busy_limit_s=0)
     with pytest.raises(ModelCallError) as exc_info:
         client.complete(_request())
     assert exc_info.value.retryable is True
@@ -446,17 +444,22 @@ def test_transport_error_retries_then_succeeds() -> None:
     assert sleeps == [0.2]
 
 
-def test_transport_error_exhausted_maps_to_retryable_model_call_error() -> None:
+def test_transport_error_past_the_busy_limit_is_not_retried_further() -> None:
     sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         connect_message = "always down"
         raise httpx.ConnectError(connect_message, request=request)
 
-    client = _client(httpx.MockTransport(handler), sleep=sleeps.append, retry_base_delay_s=0.1)
+    client = _client(
+        httpx.MockTransport(handler),
+        sleep=sleeps.append,
+        retry_base_delay_s=0.1,
+        busy_limit_s=0.35,
+    )
     with pytest.raises(ModelCallError) as exc_info:
         client.complete(_request())
-    assert exc_info.value.retryable is True
+    assert exc_info.value.retryable is False
     assert "transport error" in str(exc_info.value)
     assert sleeps == [0.1, 0.2]
 
@@ -568,8 +571,8 @@ def test_real_transport_refused_unless_network_env_allows(
 
 def test_constructor_validates_configuration() -> None:
     transport = httpx.MockTransport(lambda _request: httpx.Response(200))
-    with pytest.raises(ValueError, match="max_retries"):
-        _client(transport, max_retries=-1)
+    with pytest.raises(ValueError, match="busy_limit_s"):
+        _client(transport, busy_limit_s=-1)
     with pytest.raises(ValueError, match="retry_base_delay_s"):
         _client(transport, retry_base_delay_s=-0.1)
     with pytest.raises(ValueError, match="base_url"):

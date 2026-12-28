@@ -153,7 +153,7 @@ def test_sap_change_survives_mid_turn_deadlines_without_double_apply(finisher: s
     clock = FixedClock()
     backend = InMemorySapBackend(clock=clock, config=SapConfig.from_env({}))
     transport = build_mock_transport({})
-    client = OpenRouterClient(httpx.Client(transport=transport), api_key="sk-test", max_retries=0)
+    client = OpenRouterClient(httpx.Client(transport=transport), api_key="sk-test", busy_limit_s=0)
     scheduler = InMemoryScheduler()
     runtime = make_memory_runtime(
         clock=clock, backend=backend, scheduler=scheduler, model=SlowModel(client, clock)

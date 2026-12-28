@@ -2,8 +2,8 @@
 
 from iris.adapters.openrouter.client import (
     DEFAULT_BASE_URL,
+    DEFAULT_BUSY_LIMIT_S,
     DEFAULT_HTTP_REFERER,
-    DEFAULT_MAX_RETRIES,
     DEFAULT_RETRY_BASE_DELAY_S,
     DEFAULT_TITLE,
     OpenRouterClient,
@@ -22,8 +22,8 @@ from iris.adapters.openrouter.mock_server import (
 
 __all__ = [
     "DEFAULT_BASE_URL",
+    "DEFAULT_BUSY_LIMIT_S",
     "DEFAULT_HTTP_REFERER",
-    "DEFAULT_MAX_RETRIES",
     "DEFAULT_MOCK_MODEL",
     "DEFAULT_RETRY_BASE_DELAY_S",
     "DEFAULT_TITLE",

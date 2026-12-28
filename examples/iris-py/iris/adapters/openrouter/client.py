@@ -14,9 +14,12 @@ Wire behavior:
     `ModelResult.events` or `ModelCallError.events`;
   - a provider that ignores `stream: true` and answers `application/json` is read as a
     non-streamed reply;
-  - HTTP 429/5xx retries use injectable exponential backoff `sleep`;
+  - a busy service (no connection, 408/409/429/5xx, such an error inside a 200 reply, a
+    reply that broke off) is waited for with the same request, for `busy_limit_s` from the
+    first failure; giving up then is not retryable. Nothing is asked again once text or a
+    tool call has arrived;
   - with a `deadline_at`, the whole call (every attempt, every read and every backoff
-    sleep) ends before it: a retry that cannot finish in time is not started;
+    sleep) ends before it: a wait that would pass it ends there, still retryable;
   - `on_text` receives a streamed reply's text as it arrives (the first piece at once,
     later ones joined), and `cancelled` is asked while the call waits; the connection is
     read on a worker thread (`exchange.py`), and hooks run on the calling thread only.
@@ -25,10 +28,13 @@ Wire behavior:
 from __future__ import annotations
 
 import json
+import math
 import os
+import random as _random
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -38,7 +44,8 @@ from iris.adapters.openrouter.exchange import Exchange
 from iris.adapters.openrouter.stream import (
     StreamAccumulator,
     _stream_error_message,
-    _stream_error_retryable,
+    classify_error,
+    is_empty_balance,
     is_retryable_status,
     parse_usage,
 )
@@ -59,9 +66,12 @@ if TYPE_CHECKING:
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_HTTP_REFERER = "https://github.com/iris-agent/iris"
 DEFAULT_TITLE = "iris"
-DEFAULT_MAX_RETRIES = 2
+DEFAULT_BUSY_LIMIT_S = 300.0
 DEFAULT_RETRY_BASE_DELAY_S = 0.5
-MAX_RETRY_DELAY_S = 60.0
+MAX_RETRY_DELAY_S = 15.0
+_RETRY_AFTER_JITTER_S = 0.5
+_MAX_DOUBLINGS = 30
+_MAX_BROKEN_TRIES = 3
 DEFAULT_COMMIT_INTERVAL_S = 0.2
 _POLL_S = 0.1
 _CANCEL_POLL_S = 0.5
@@ -169,11 +179,6 @@ class _Deadline:
             pool=limit(base.pool),
         )
 
-    def fits(self, delay_s: float) -> bool:
-        """True when a pause of `delay_s` still leaves time to act afterwards."""
-        remaining = self.remaining_s()
-        return remaining is None or delay_s < remaining
-
 
 def _deadline_error(body: dict[str, Any], events: list[ModelEvent] | None = None) -> ModelCallError:
     """The error for a call that ran out of time before the deadline (retryable)."""
@@ -242,7 +247,7 @@ class _Reply:
     """What one exchange brought back; streamed lines go to the accumulator."""
 
     status: int = 0
-    retry_after: str | None = None
+    headers: httpx.Headers | None = None
     content: bytes = b""
     whole: bool = False
     """A successful reply in one JSON document, whatever was asked for."""
@@ -263,8 +268,8 @@ def _read(
         item = exchange.take(_POLL_S if remaining is None else max(0.0, min(_POLL_S, remaining)))
         kind, value = ("", None) if item is None else item
         if kind == "head":
-            head = cast("tuple[int, str | None, bool]", value)
-            reply.status, reply.retry_after, reply.whole = head
+            head = cast("tuple[int, httpx.Headers, bool]", value)
+            reply.status, reply.headers, reply.whole = head
         elif kind == "body":
             reply.content = cast("bytes", value)
         elif kind == "error":
@@ -299,35 +304,149 @@ def _run_hooks(hooks: _Hooks, accumulator: StreamAccumulator | None, body: dict[
     raise _cancelled_error(body, events)
 
 
-def _error_of(
+@dataclass(slots=True)
+class _Failure:
+    """One try that failed, and whether to wait and send it again."""
+
+    error: ModelCallError
+    busy: bool = False
+    visible: bool = False
+    """Text or a tool call had arrived, so it is never asked for again."""
+    broke_off: bool = False
+    """The reply began and was cut: it may be billed."""
+    cause: BaseException | None = None
+
+
+def _visible(accumulator: StreamAccumulator) -> bool:
+    return bool(accumulator.text_parts or accumulator.tool_calls)
+
+
+def _failure_of(
     reply: _Reply, accumulator: StreamAccumulator | None, body: dict[str, Any]
-) -> ModelCallError | None:
-    """The error an exchange ended in, if any; `retryable` says whether to send it again."""
+) -> _Failure | None:
+    """The failure an exchange ended in, if its transport or HTTP status says so."""
     failure = reply.failure
-    if failure is not None:
-        if not isinstance(failure, httpx.TransportError):
-            raise failure
-        if accumulator is not None and 0 < reply.status < _HTTP_CLIENT_ERROR:
-            # Text may have been handed over: the caller decides whether to ask again.
-            msg = f"OpenRouter stream transport error: {failure}"
-            raise ModelCallError(
-                msg,
-                raw_request=body,
-                raw_response=accumulator.raw_response(),
-                events=accumulator.events_for_abort("stream_eof"),
-                retryable=True,
-            ) from failure
-        msg = f"OpenRouter transport error: {failure}"
-        return ModelCallError(msg, raw_request=body, retryable=True)
-    if reply.status < _HTTP_CLIENT_ERROR:
+    if failure is not None and not isinstance(failure, httpx.TransportError):
+        raise failure
+    if reply.status >= _HTTP_CLIENT_ERROR:
+        raw_error = _parse_json_bytes(reply.content, reply.status)
+        busy = is_retryable_status(reply.status) and not is_empty_balance(raw_error.get("error"))
+        error = ModelCallError(
+            _http_error_message(reply.status, raw_error),
+            raw_request=body,
+            raw_response=raw_error,
+            retryable=busy,
+        )
+        return _Failure(error, busy=busy, cause=failure)
+    if failure is None:
         return None
-    raw_error = _parse_json_bytes(reply.content, reply.status)
-    return ModelCallError(
-        _http_error_message(reply.status, raw_error),
-        raw_request=body,
-        raw_response=raw_error,
-        retryable=is_retryable_status(reply.status),
-    )
+    if accumulator is not None and reply.status:
+        # Text may have been handed over: the caller decides whether to ask again.
+        error = ModelCallError(
+            f"OpenRouter stream transport error: {failure}",
+            raw_request=body,
+            raw_response=accumulator.raw_response(),
+            events=accumulator.events_for_abort("stream_eof"),
+        )
+        return _Failure(
+            error,
+            busy=True,
+            visible=_visible(accumulator),
+            broke_off=accumulator.saw_chunk,
+            cause=failure,
+        )
+    error = ModelCallError(f"OpenRouter transport error: {failure}", raw_request=body)
+    return _Failure(error, busy=True, broke_off=reply.status > 0, cause=failure)
+
+
+def _asked_delay_s(headers: httpx.Headers | None, now: datetime) -> float | None:
+    """How long the service asked to be left alone (`retry-after-ms` or `Retry-After`)."""
+    if headers is None:
+        return None
+    for name, unit_s in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+        try:
+            asked = float(headers.get(name, "")) * unit_s
+        except ValueError:
+            continue
+        if math.isfinite(asked) and asked >= 0:
+            return asked
+    try:
+        at = parsedate_to_datetime(headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    # A date without a zone is UTC in HTTP.
+    return max(0.0, (at.replace(tzinfo=at.tzinfo or UTC) - now).total_seconds())
+
+
+class _BusyWait:
+    """The waits of one call."""
+
+    def __init__(
+        self,
+        limit_s: float,
+        first_s: float,
+        sleep: Callable[[float], None],
+        random: Callable[[], float],
+        now: Callable[[], datetime],
+    ) -> None:
+        """Count the tries of one call against `limit_s`."""
+        self._limit_s = limit_s
+        self._first_s = first_s
+        self._sleep = sleep
+        self._random = random
+        self._now = now
+        self._tries = 0
+        self._broken = 0
+        self._since: datetime | None = None
+
+    def _pause_s(self, asked_s: float | None) -> float:
+        base = min(self._first_s * 2.0 ** min(self._tries, _MAX_DOUBLINGS), MAX_RETRY_DELAY_S)
+        self._tries += 1
+        pause = base / 2 + self._random() * base / 2
+        if asked_s is None:
+            return pause
+        return max(pause, asked_s) + self._random() * _RETRY_AFTER_JITTER_S
+
+    def next(
+        self,
+        failure: _Failure,
+        headers: httpx.Headers | None,
+        deadline: _Deadline,
+        cancelled: Callable[[], bool] | None,
+    ) -> None:
+        """Return when it is time to ask again; otherwise raise the call's error."""
+        error = failure.error
+        if not failure.busy or failure.visible or self._limit_s == 0:
+            raise error from failure.cause
+        now = self._now()
+        self._since = self._since or now
+        self._broken += failure.broke_off
+        pause = self._pause_s(_asked_delay_s(headers, now))
+        waited = (now - self._since).total_seconds()
+        if self._broken >= _MAX_BROKEN_TRIES or waited + pause > self._limit_s:
+            # Not retryable, so that the core does not multiply the wait.
+            error.retryable = False
+            raise error from failure.cause
+        remaining = deadline.remaining_s()
+        if remaining is not None and pause >= remaining:
+            # Still busy and retryable at the deadline, so that the core pauses the run.
+            while (left := deadline.remaining_s() or 0.0) > 0:
+                self._doze(left, error.raw_request, cancelled)
+            raise error from failure.cause
+        while pause > 0:
+            self._doze(pause, error.raw_request, cancelled)
+            pause -= _CANCEL_POLL_S
+
+    def _doze(
+        self,
+        left_s: float,
+        body: dict[str, Any] | None,
+        cancelled: Callable[[], bool] | None,
+    ) -> None:
+        """Sleep one piece of a pause, then ask `cancelled`."""
+        self._sleep(min(left_s, _CANCEL_POLL_S))
+        if cancelled is not None and cancelled():
+            raise _cancelled_error(body or {})
 
 
 class OpenRouterClient:
@@ -341,17 +460,22 @@ class OpenRouterClient:
         base_url: str = DEFAULT_BASE_URL,
         referer: str = DEFAULT_HTTP_REFERER,
         title: str = DEFAULT_TITLE,
-        max_retries: int = DEFAULT_MAX_RETRIES,
+        busy_limit_s: float = DEFAULT_BUSY_LIMIT_S,
         retry_base_delay_s: float = DEFAULT_RETRY_BASE_DELAY_S,
         sleep: Callable[[float], None] | None = None,
+        random: Callable[[], float] | None = None,
         anthropic_cache: bool = True,
         now: Callable[[], datetime] | None = None,
         commit_interval_s: float = DEFAULT_COMMIT_INTERVAL_S,
     ) -> None:
-        """Create a client over `http`, guarded against accidental real network use."""
+        """Create a client over `http`, guarded against accidental real network use.
+
+        `busy_limit_s` is how long one call goes on asking a busy service, counted from
+        its first failure; 0 never waits and leaves retrying to the caller.
+        """
         _ensure_safe_transport(http)
-        if max_retries < 0:
-            msg = "max_retries must be non-negative"
+        if busy_limit_s < 0:
+            msg = "busy_limit_s must be non-negative"
             raise ValueError(msg)
         if retry_base_delay_s < 0:
             msg = "retry_base_delay_s must be non-negative"
@@ -364,9 +488,10 @@ class OpenRouterClient:
         self._base_url = base_url
         self._referer = referer
         self._title = title
-        self._max_retries = max_retries
+        self._busy_limit_s = busy_limit_s
         self._retry_base_delay_s = retry_base_delay_s
         self._sleep: Callable[[float], None] = time.sleep if sleep is None else sleep
+        self._random: Callable[[], float] = _random.random if random is None else random
         self._anthropic_cache = anthropic_cache
         self._commit_interval_s = commit_interval_s
         self._now: Callable[[], datetime] = (lambda: datetime.now(UTC)) if now is None else now
@@ -393,17 +518,6 @@ class OpenRouterClient:
             return _add_anthropic_cache_control(body)
         return body
 
-    def _retry_delay(self, attempt_index: int, retry_after: str | None) -> float:
-        """Compute exponential backoff delay honoring Retry-After when larger."""
-        delay = self._retry_base_delay_s * (2**attempt_index)
-        if retry_after is not None:
-            try:
-                header_delay = float(retry_after)
-            except ValueError:
-                header_delay = 0.0
-            delay = max(delay, header_delay)
-        return min(delay, MAX_RETRY_DELAY_S)
-
     def complete(
         self,
         request: ChatRequest,
@@ -418,7 +532,7 @@ class OpenRouterClient:
             deadline_at: Aware instant by which the call (retries and backoff included)
                 must be over; a call that cannot finish raises a retryable ModelCallError.
             on_text: Receives a streamed reply's text, in order, while it arrives. Once it
-                has been called the call is never retried here.
+                has been called, or a tool call has arrived, the call is never retried here.
             cancelled: Asked while the call waits; when true the upstream call is closed
                 and a ModelCallError raised.
         """
@@ -430,7 +544,10 @@ class OpenRouterClient:
             # A connection of its own, so its socket is known and can be shut down.
             headers["Connection"] = "close"
         payload = _encode_body(body)
-        for attempt_index in range(self._max_retries + 1):
+        wait = _BusyWait(
+            self._busy_limit_s, self._retry_base_delay_s, self._sleep, self._random, self._now
+        )
+        while True:
             if deadline.expired():
                 raise _deadline_error(body)
             accumulator = StreamAccumulator() if request.stream else None
@@ -447,21 +564,20 @@ class OpenRouterClient:
                 accumulator = None
             if accumulator is not None:
                 hooks.hand_over(accumulator.text_parts, rest=True)
-            error = _error_of(reply, accumulator, body)
-            if error is None:
+            outcome: ModelResult | _Failure | None = _failure_of(reply, accumulator, body)
+            if outcome is None:
                 if accumulator is not None:
-                    return self._finish_stream(body, accumulator)
-                return self._parse_non_streaming_success(body, reply.content)
-            if error.retryable and attempt_index < self._max_retries:
-                delay = self._retry_delay(attempt_index, reply.retry_after)
-                if self._backoff(deadline, delay, body, cancelled):
-                    continue
-            raise error from reply.failure
-        msg = "OpenRouter retry loop exhausted unexpectedly"
-        raise ModelCallError(msg, raw_request=body, retryable=True)
+                    outcome = self._finish_stream(body, accumulator)
+                else:
+                    outcome = self._parse_non_streaming_success(body, reply.content)
+            if isinstance(outcome, ModelResult):
+                return outcome
+            wait.next(outcome, reply.headers, deadline, cancelled)
 
-    def _parse_non_streaming_success(self, body: dict[str, Any], content: bytes) -> ModelResult:
-        """Parse a 2xx non-streaming response body into a ModelResult."""
+    def _parse_non_streaming_success(
+        self, body: dict[str, Any], content: bytes
+    ) -> ModelResult | _Failure:
+        """Parse a 2xx non-streaming response body into a result or a reported failure."""
         raw_response = _decode_json_object(content)
         if raw_response is None:
             msg = "invalid OpenRouter response: expected a JSON object"
@@ -473,12 +589,14 @@ class OpenRouterClient:
             )
         upstream_error = raw_response.get("error")
         if upstream_error is not None:
-            raise ModelCallError(
+            retryable, busy = classify_error(upstream_error)
+            error = ModelCallError(
                 _stream_error_message(upstream_error),
                 raw_request=body,
                 raw_response=raw_response,
-                retryable=_stream_error_retryable(upstream_error),
+                retryable=retryable,
             )
+            return _Failure(error, busy=busy)
         try:
             response = ChatResponse.model_validate(raw_response)
         except ValidationError as exc:
@@ -506,45 +624,28 @@ class OpenRouterClient:
             cost_usd=cost,
         )
 
-    def _backoff(
-        self,
-        deadline: _Deadline,
-        delay_s: float,
-        body: dict[str, Any],
-        cancelled: Callable[[], bool] | None,
-    ) -> bool:
-        """Sleep before a retry; False (no sleep) when the deadline would pass first."""
-        if not deadline.fits(delay_s):
-            return False
-        if cancelled is None:
-            self._sleep(delay_s)
-            return True
-        while delay_s > 0:
-            self._sleep(min(delay_s, _CANCEL_POLL_S))
-            delay_s -= _CANCEL_POLL_S
-            if cancelled():
-                raise _cancelled_error(body)
-        return True
-
-    def _finish_stream(self, body: dict[str, Any], accumulator: StreamAccumulator) -> ModelResult:
+    def _finish_stream(
+        self, body: dict[str, Any], accumulator: StreamAccumulator
+    ) -> ModelResult | _Failure:
         """Turn an accumulator into success or a mid-stream failure."""
         if accumulator.error_message is not None:
-            msg = accumulator.error_message
-            raise ModelCallError(
-                msg,
+            error = ModelCallError(
+                accumulator.error_message,
                 raw_request=body,
                 raw_response=accumulator.error_response(),
                 events=accumulator.events_for_abort("stream_error"),
                 retryable=accumulator.error_retryable,
             )
+            return _Failure(error, busy=accumulator.error_busy, visible=_visible(accumulator))
         if not accumulator.saw_done:
-            msg = "OpenRouter stream ended before [DONE]"
-            raise ModelCallError(
-                msg,
+            error = ModelCallError(
+                "OpenRouter stream ended before [DONE]",
                 raw_request=body,
                 raw_response=accumulator.raw_response(),
                 events=accumulator.events_for_abort("stream_eof"),
-                retryable=True,
+            )
+            return _Failure(
+                error, busy=True, visible=_visible(accumulator), broke_off=accumulator.saw_chunk
             )
         return ModelResult(
             raw_request=body,

@@ -22,17 +22,35 @@ if TYPE_CHECKING:
 
     from iris.core.types import ModelEvent
 
-_HTTP_TOO_MANY_REQUESTS = 429
+_BUSY_STATUSES = frozenset({408, 409, 429})
 _HTTP_SERVER_ERROR = 500
 _HTTP_SERVER_ERROR_MAX = 600
+_BUSY_CODES = frozenset(
+    {
+        "overloaded_error",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "server_error",
+        "api_error",
+        "timeout_error",
+    }
+)
+_EMPTY_BALANCE = frozenset({"insufficient_quota", "billing_error"})
 
 
 def is_retryable_status(status_code: int) -> bool:
-    """Return True for HTTP 429 and 5xx responses."""
-    return (
-        status_code == _HTTP_TOO_MANY_REQUESTS
-        or _HTTP_SERVER_ERROR <= status_code < _HTTP_SERVER_ERROR_MAX
+    """Return True for HTTP 408, 409, 429 and 5xx responses."""
+    return status_code in _BUSY_STATUSES or (
+        _HTTP_SERVER_ERROR <= status_code < _HTTP_SERVER_ERROR_MAX
     )
+
+
+def is_empty_balance(error: object) -> bool:
+    """True when the account has no money left, which waiting does not mend (even as 429)."""
+    if not isinstance(error, dict):
+        return False
+    error_dict = cast("dict[str, object]", error)
+    return any(str(error_dict.get(key)) in _EMPTY_BALANCE for key in ("code", "type"))
 
 
 def _int_field(value: object, default: int = 0) -> int:
@@ -90,20 +108,24 @@ def parse_usage(raw: object) -> Usage | None:
     )
 
 
-def _stream_error_retryable(error: object) -> bool:
-    """Decide whether an in-stream OpenRouter error is retryable."""
+def classify_error(error: object) -> tuple[bool, bool]:
+    """Read an error reported inside a 200 reply as (retryable, worth waiting for)."""
+    if is_empty_balance(error):
+        return False, False
     if isinstance(error, dict):
-        error_dict = cast("dict[str, object]", error)
-        code = error_dict.get("code")
-        if isinstance(code, int) and not isinstance(code, bool):
-            return is_retryable_status(code)
+        code = cast("dict[str, object]", error).get("code")
         if isinstance(code, str):
+            lowered = code.lower()
+            if lowered in _BUSY_CODES:
+                return True, True
             try:
-                return is_retryable_status(int(code))
+                code = int(code)
             except ValueError:
-                lowered = code.lower()
-                return not lowered.startswith(("invalid", "auth", "permission", "not_found"))
-    return True
+                return not lowered.startswith(("invalid", "auth", "permission", "not_found")), False
+        if isinstance(code, int) and not isinstance(code, bool):
+            busy = is_retryable_status(code)
+            return busy, busy
+    return True, False
 
 
 def _stream_error_message(error: object) -> str:
@@ -146,6 +168,7 @@ class StreamAccumulator:
         self.error_message: str | None = None
         self.error_payload: object = None
         self.error_retryable = True
+        self.error_busy = False
 
     def process_line(self, raw_line: str) -> None:
         """Process one SSE line from the upstream response."""
@@ -173,19 +196,19 @@ class StreamAccumulator:
         chunk = cast("dict[str, object]", parsed)
         if "error" in chunk:
             error = chunk.get("error")
-            self._set_error(
-                _stream_error_message(error),
-                error,
-                retryable=_stream_error_retryable(error),
-            )
+            retryable, busy = classify_error(error)
+            self._set_error(_stream_error_message(error), error, retryable=retryable, busy=busy)
             return
         self._apply_chunk(chunk)
 
-    def _set_error(self, message: str, payload: object, *, retryable: bool) -> None:
+    def _set_error(
+        self, message: str, payload: object, *, retryable: bool, busy: bool = False
+    ) -> None:
         """Record an in-stream error and stop consuming chunks."""
         self.error_message = message
         self.error_payload = payload
         self.error_retryable = retryable
+        self.error_busy = busy
 
     def _apply_chunk(self, chunk: dict[str, object]) -> None:
         """Apply one parsed OpenRouter chat.completion.chunk object."""

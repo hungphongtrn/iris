@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import quote
@@ -274,8 +274,11 @@ class Runtime:
         """
         return (self.deadline_margin_ms + self.max_clock_skew_ms) / 1000.0 + LEASE_SLACK_S
 
-    def drive_deps(self) -> DriveDeps:
+    def drive_deps(self, deadline_at: datetime | None = None) -> DriveDeps:
         """Build DriveDeps for one drive() call from this runtime."""
+        summarizer = self.summarizer
+        if isinstance(summarizer, ModelSummarizer):
+            summarizer = replace(summarizer, deadline_at=deadline_at, now=self.clock.now)
         return DriveDeps(
             journal=self.journal,
             sandbox=self.sandbox,
@@ -285,7 +288,7 @@ class Runtime:
             clock=self.clock,
             ids=self.ids,
             scheduler=self.scheduler,
-            summarizer=self.summarizer,
+            summarizer=summarizer,
             system_prompt=self.system_prompt,
             model_config=self.model_config,
             approval_ttl_s=self.approval_ttl_s,
@@ -503,7 +506,7 @@ def _build_model(env: Mapping[str, str], agent_package: str) -> ModelClient:
             http,
             api_key=env.get("IRIS_OPENROUTER_API_KEY", "sk-mock"),
             base_url=base_url,
-            max_retries=0,
+            busy_limit_s=0,
         )
     if mode in {"openrouter", "live"}:
         api_key = env.get("IRIS_OPENROUTER_API_KEY", "").strip()
@@ -511,7 +514,7 @@ def _build_model(env: Mapping[str, str], agent_package: str) -> ModelClient:
             msg = "IRIS_OPENROUTER_API_KEY is required when IRIS_MODEL_MODE=openrouter"
             raise ValueError(msg)
         http = httpx.Client()
-        return OpenRouterClient(http, api_key=api_key, base_url=base_url, max_retries=2)
+        return OpenRouterClient(http, api_key=api_key, base_url=base_url)
     msg = f"unsupported IRIS_MODEL_MODE: {mode!r} (expected mock or openrouter)"
     raise ValueError(msg)
 
