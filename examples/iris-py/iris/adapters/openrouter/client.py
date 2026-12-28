@@ -48,6 +48,7 @@ from iris.adapters.openrouter.stream import (
     is_empty_balance,
     is_retryable_status,
     parse_usage,
+    reply_text,
 )
 from iris.core.errors import ModelCallError
 from iris.core.protocols import ModelResult
@@ -598,7 +599,8 @@ class OpenRouterClient:
             )
             return _Failure(error, busy=busy)
         try:
-            response = ChatResponse.model_validate(raw_response)
+            # Usage is read apart: one unusable count must not fail the call.
+            response = ChatResponse.model_validate(_readable(raw_response))
         except ValidationError as exc:
             msg = f"invalid OpenRouter response: {exc}"
             raise ModelCallError(
@@ -637,9 +639,10 @@ class OpenRouterClient:
                 retryable=accumulator.error_retryable,
             )
             return _Failure(error, busy=accumulator.error_busy, visible=_visible(accumulator))
-        if not accumulator.saw_done:
+        if not accumulator.saw_done or accumulator.finish_reason is None:
+            where = "without a finish_reason" if accumulator.saw_done else "before [DONE]"
             error = ModelCallError(
-                "OpenRouter stream ended before [DONE]",
+                f"OpenRouter stream ended {where}",
                 raw_request=body,
                 raw_response=accumulator.raw_response(),
                 events=accumulator.events_for_abort("stream_eof"),
@@ -654,6 +657,26 @@ class OpenRouterClient:
             events=list(accumulator.events),
             cost_usd=accumulator.cost_usd(),
         )
+
+
+def _readable(reply: dict[str, Any]) -> dict[str, Any]:
+    """The reply as it is validated: no usage, and a refusal in place of missing content."""
+    readable = {key: value for key, value in reply.items() if key != "usage"}
+    choices = readable.get("choices")
+    if isinstance(choices, list):
+        readable["choices"] = [_with_reply_text(choice) for choice in cast("list[Any]", choices)]
+    return readable
+
+
+def _with_reply_text(choice: object) -> object:
+    if not isinstance(choice, dict):
+        return choice
+    choice_dict = cast("dict[str, object]", choice)
+    message = choice_dict.get("message")
+    if not isinstance(message, dict):
+        return choice_dict
+    message_dict = cast("dict[str, object]", message)
+    return {**choice_dict, "message": {**message_dict, "content": reply_text(message_dict)}}
 
 
 def _ensure_safe_transport(http: httpx.Client) -> None:

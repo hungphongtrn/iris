@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
@@ -53,34 +54,36 @@ def is_empty_balance(error: object) -> bool:
     return any(str(error_dict.get(key)) in _EMPTY_BALANCE for key in ("code", "type"))
 
 
-def _int_field(value: object, default: int = 0) -> int:
-    """Coerce a usage integer field defensively."""
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return default
-    return default
+def _count(value: object) -> int | None:
+    """Read a token count; None when it is not a finite number of zero or more."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        count = int(value)
+    except (ValueError, OverflowError):
+        return None
+    return count if count >= 0 else None
 
 
 def _float_field(value: object) -> float | None:
-    """Coerce an optional usage cost field to float."""
-    if isinstance(value, bool):
+    """Coerce an optional usage cost field to a finite float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _cost(usage: dict[str, object]) -> float | None:
+    """What the call cost: with the customer's own provider key, the router's fee and theirs."""
+    cost = _float_field(usage.get("cost"))
+    details = usage.get("cost_details")
+    if usage.get("is_byok") is not True or not isinstance(details, dict):
+        return cost
+    upstream = _float_field(cast("dict[str, object]", details).get("upstream_inference_cost"))
+    return cost if upstream is None else (cost or 0.0) + upstream
 
 
 def parse_usage(raw: object) -> Usage | None:
@@ -88,11 +91,12 @@ def parse_usage(raw: object) -> Usage | None:
     if not isinstance(raw, dict):
         return None
     usage_dict = cast("dict[str, object]", raw)
-    prompt_tokens = _int_field(usage_dict.get("prompt_tokens"))
-    completion_tokens = _int_field(usage_dict.get("completion_tokens"))
+    prompt_tokens = _count(usage_dict.get("prompt_tokens")) or 0
+    completion_tokens = _count(usage_dict.get("completion_tokens")) or 0
     total_raw = usage_dict.get("total_tokens")
-    total_tokens = prompt_tokens + completion_tokens if total_raw is None else _int_field(total_raw)
-    cost = _float_field(usage_dict.get("cost"))
+    total_tokens = (
+        prompt_tokens + completion_tokens if total_raw is None else _count(total_raw) or 0
+    )
     details = usage_dict.get("prompt_tokens_details")
     cached = (
         cast("dict[str, object]", details).get("cached_tokens")
@@ -103,9 +107,16 @@ def parse_usage(raw: object) -> Usage | None:
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
-        cost=cost,
-        cached_tokens=None if cached is None else _int_field(cached),
+        cost=_cost(usage_dict),
+        cached_tokens=_count(cached),
     )
+
+
+def reply_text(message: dict[str, object]) -> object:
+    """A message's or delta's content; a refusal is the reply when there is none."""
+    content = message.get("content")
+    refusal = message.get("refusal")
+    return refusal if not content and isinstance(refusal, str) else content
 
 
 def classify_error(error: object) -> tuple[bool, bool]:
@@ -242,7 +253,7 @@ class StreamAccumulator:
 
     def _apply_delta(self, delta: dict[str, object]) -> None:
         """Apply assistant text/tool-call fragments from a delta object."""
-        content = delta.get("content")
+        content = reply_text(delta)
         if isinstance(content, str) and content:
             self.text_parts.append(content)
             self.events.append(ModelTextDelta(text=content))

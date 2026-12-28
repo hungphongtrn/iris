@@ -86,6 +86,7 @@ def _handler(server: SlowServer) -> type[BaseHTTPRequestHandler]:
                     time.sleep(server.gap_s)
                 self._event({"choices": [{"index": 0, "delta": {"content": piece}}]})
             server.finished.set()
+            self._event({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
             self._event({"choices": [], "usage": {"prompt_tokens": 1, "cost": 0.5}})
             self.wfile.write(b"data: [DONE]\n\n")
 
