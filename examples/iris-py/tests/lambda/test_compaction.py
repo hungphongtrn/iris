@@ -51,7 +51,7 @@ def test_model_summarizer_falls_back_when_the_model_fails() -> None:
     summarizer = ModelSummarizer(model=failing, model_id="mock/model")
     summary = summarizer.summarize([ChatMessage(role="user", content="hello")])
     assert summary[0].role == "system"
-    assert "hello" in (summary[0].content or "")
+    assert summary[1:] == [ChatMessage(role="user", content="hello")]
 
 
 def test_drive_compacts_and_continues_when_the_policy_triggers() -> None:

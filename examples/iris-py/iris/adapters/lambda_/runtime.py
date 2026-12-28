@@ -36,7 +36,9 @@ from iris.adapters.lambda_.scheduler import (
     RecordingScheduler,
 )
 from iris.adapters.lambda_.summarizer import (
+    DEFAULT_MAX_DIGEST_CHARS,
     DEFAULT_MAX_SUMMARY_CHARS,
+    BetweenRunsPolicy,
     DeterministicSummarizer,
     ModelSummarizer,
 )
@@ -50,7 +52,6 @@ from iris.core.loop import (
     CompactionPolicy,
     DriveDeps,
     ModelConfig,
-    TokenThresholdPolicy,
 )
 from iris.core.types import ExecBudget
 
@@ -87,8 +88,12 @@ DEFAULT_MAX_CLOCK_SKEW_MS = 2000
 LEASE_SLACK_S = 1.0
 """Time the lease outlives Lambda's hard kill, on top of the clock skew."""
 
-DEFAULT_COMPACT_TOKEN_THRESHOLD = 2000
-"""Projected-token threshold for the default compaction policy (~8k characters)."""
+DEFAULT_COMPACT_TOKEN_THRESHOLD = 48_000
+"""Projected-token threshold for the default compaction policy.
+
+High on purpose: every compaction changes the start of the request and so throws the
+provider's prompt cache away, and many models cache nothing below a few thousand tokens.
+"""
 
 DEFAULT_RETRY_AFTER_MS = 1000
 """Retry-After hint returned with a retryable 409/503 response."""
@@ -534,11 +539,12 @@ def _build_compaction(
     if threshold <= 0:
         msg = "IRIS_COMPACT_TOKEN_THRESHOLD must be positive"
         raise ValueError(msg)
-    max_chars = _int_env(env, "IRIS_COMPACT_MAX_SUMMARY_CHARS", DEFAULT_MAX_SUMMARY_CHARS)
+    default_chars = DEFAULT_MAX_DIGEST_CHARS if model_mode == "mock" else DEFAULT_MAX_SUMMARY_CHARS
+    max_chars = _int_env(env, "IRIS_COMPACT_MAX_SUMMARY_CHARS", default_chars)
     if max_chars <= 0:
         msg = "IRIS_COMPACT_MAX_SUMMARY_CHARS must be positive"
         raise ValueError(msg)
-    policy = cast("CompactionPolicy", TokenThresholdPolicy(threshold=threshold))
+    policy = cast("CompactionPolicy", BetweenRunsPolicy(threshold=threshold))
     summarizer: Summarizer
     if model_mode == "mock":
         summarizer = DeterministicSummarizer(max_chars=max_chars)

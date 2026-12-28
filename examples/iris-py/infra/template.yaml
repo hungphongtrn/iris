@@ -47,7 +47,7 @@ Parameters:
       absorbs the retryable 503 overload response when the pool is saturated.
   CompactTokenThreshold:
     Type: Number
-    Default: 2000
+    Default: 48000
     MinValue: 100
     Description: Projected-token threshold for the default compaction policy.
   PrincipalMap:
