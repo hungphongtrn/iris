@@ -261,3 +261,17 @@ def test_the_live_model_client_gives_a_model_time_to_think(
     )
 
     assert (built[0].timeout.connect, built[0].timeout.read) == (10.0, 300.0)
+
+
+def test_build_runtime_reads_the_frozen_system_prompt_setting(tmp_path: Path) -> None:
+    env = {
+        "IRIS_PG_DSN": "postgresql://iris:iris@127.0.0.1:1/iris",
+        "IRIS_MODEL_MODE": "mock",
+        "IRIS_ARTIFACT_DIR": str(tmp_path / "artifacts"),
+        "IRIS_SCHEDULER_MODE": "recording",
+    }
+    assert not build_runtime(env).drive_deps().frozen_system_prompt
+    frozen = build_runtime({**env, "IRIS_FROZEN_SYSTEM_PROMPT": "true"})
+    assert frozen.drive_deps().frozen_system_prompt
+    with pytest.raises(ValueError, match="IRIS_FROZEN_SYSTEM_PROMPT"):
+        build_runtime({**env, "IRIS_FROZEN_SYSTEM_PROMPT": "maybe"})

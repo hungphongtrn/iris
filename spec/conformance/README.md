@@ -114,6 +114,7 @@ afterwards. Vector keys:
 | `sandbox_result` | The sandbox ignores the script and returns this result (section 6.2). |
 | `inline_limit_bytes` | Host setting of SPEC §5.10. Default 262144. |
 | `max_snapshot_bytes` | Host setting of SPEC §5.10. Default none. |
+| `frozen_system_prompt` | Host setting of SPEC §5: `true` keeps a session on the system prompt it has. Default `false`. |
 | `expect_final_record_types` | After the last step, every listed record type appears at least once in the journal of the session of the last step. |
 
 ## 5. Fixture: the deployment every vector runs in
@@ -266,7 +267,7 @@ carry `request_cancel: true`: while the handler runs, it sets the cancel flag of
 ## 8. Steps and the runner algorithm
 
 State: `session` (starts as `conf-session`), `env` (starts empty), the harness (deployment above,
-`deadline_at`, a mutable `system_prompt`, a mutable compaction policy).
+`deadline_at`, a mutable `system_prompt`, which may be none, a mutable compaction policy).
 
 For each step, in order:
 
@@ -278,7 +279,7 @@ For each step, in order:
    `deadline_at` to none. If `deadline_after_s`, set `deadline_at` to now (after the advance) plus
    that many seconds.
 3. **Deployment and journal changes**, in this order, all before the call: `set_system_prompt`
-   (the deployment's configured prompt for sessions created from now on); `add_tools` (register
+   (the deployment's system prompt from this step on, section 8.1); `add_tools` (register
    each tool as in section 7, replacing a tool of the same name); `remove_tools` (unregister
    those names); `stop_compacting` (no compaction policy from now on); `sandbox_result`
    (from this step on the sandbox returns that result, as for the vector-level key of
@@ -329,7 +330,7 @@ returned, the vector fails.
 | `clear_deadline` | `true` | Remove the deadline. |
 | `request_cancel` | run id | Set that run's cancel flag before the call (SPEC §3.1). |
 | `pre_lease` | `true` | Another party holds the session lease for the duration of the call (the call must return `session.busy`). |
-| `set_system_prompt` | string | Change the configured system prompt (affects only sessions created later; an existing session keeps its frozen prompt). |
+| `set_system_prompt` | string or `null` | The system prompt the deployment names from this step on. `null`: it names none. A message that starts a run takes up a changed prompt (SPEC §5.2), unless the vector sets `frozen_system_prompt`. |
 | `stop_compacting` | `true` | Remove the compaction policy. |
 | `add_tools` | list of tool entries | Register or replace tools before the call (manifest changes; SPEC §5.3 Step A). |
 | `remove_tools` | list of names | Unregister tools before the call. |
@@ -405,7 +406,7 @@ stream (SPEC §2.6), so it appears in every `expect_stream` that covers one.
 | `expect_unique_call_ids` | When `true`: the tool-call ids over all `assistant.message` records of the journal are pairwise distinct. |
 | `expect_artifact_spill` | When `true`: the latest `execute.result` has an artifact reference. |
 | `expect_sanitized` | Exact list of the types of the records in the whole journal that carry `sanitized: true`, in order. |
-| `expect_projection` | Exact list of wire messages: the SPEC §5.9 projection of the whole session journal with no system message, each message as JSON with null members omitted (`role`, `content`, `tool_calls`, `tool_call_id`; a tool call is `{id, type: "function", function: {name, arguments}}`). Objects compare by member, not by order. `arguments` and `content` are texts compared exactly. The vectors that use it contain no compaction record. |
+| `expect_projection` | Exact list of wire messages: the SPEC §5.9 projection of the whole session journal given no system prompt (so there is no system message unless a `runtime.update` carries one), each message as JSON with null members omitted (`role`, `content`, `tool_calls`, `tool_call_id`; a tool call is `{id, type: "function", function: {name, arguments}}`). Objects compare by member, not by order. `arguments` and `content` are texts compared exactly. The vectors that use it contain no compaction record. |
 | `expect_record_fields` | List of checks `{type, index?, fields}`. Take the records of that `type` in the whole session journal in order; `index` (default 0, negative counts from the end) selects one, and it must exist. `fields` maps a path to an expected value. The record is the full JSON form of the record (every field, null ones included). A path is dot-separated members; a numeric segment indexes an array (`approver.scopes.0`, `diff.added_tools`). A path that does not exist reads as `null`. Values compare as JSON equality (array order matters, object members do not). Containment: other fields are not checked. String values may be placeholders (section 8.5). |
 | `expect_stream_fields` | Like `expect_record_fields`, over the client stream events of the session: `index` counts events of that `type` in the whole session stream. |
 | `expect_final_record_types` | Vector-level. See section 4. |
@@ -427,8 +428,8 @@ After every step the runner checks these for the session, whether or not the vec
 
 **Request reconstruction and wire validity.** For every `llm.request` record in the session
 journal: rebuild the message list by projecting the records before it (SPEC §5.9, starting at the
-latest compaction anchor before it, with the session's frozen system prompt from `session.created`
-as the first message). Then:
+latest compaction anchor before it; the first message is the `system_prompt` of `session.created`, or
+of that anchor, until a later `runtime.update` with a `system_prompt` replaces it). Then:
 
 1. `message_count` equals the list length and `messages_sha256` equals `sha256_hex` of the list,
    where each message is serialized as in `expect_projection` (null members omitted) (SPEC §5.4,

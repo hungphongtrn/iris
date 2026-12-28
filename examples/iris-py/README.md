@@ -3,7 +3,7 @@
 This directory is the Python implementation of the language-agnostic iris spec in
 [`../../spec/`](../../spec/). Run every command below from `examples/iris-py/`.
 
-> **Status: beta, v0.4.1.** 1335 tests pass, including every conformance vector in `../../spec/conformance/`.
+> **Status: beta, v0.5.0.** 1389 tests pass, including every conformance vector in `../../spec/conformance/`.
 
 What iris is and why it is built this way: [the root README](../../README.md) and
 [DECISIONS.md](../../DECISIONS.md). This implementation uses Pydantic v2 models for
@@ -184,6 +184,9 @@ it.
 - **Prompt cache.** For Claude models the client marks two content blocks with `cache_control`: the system
   prompt and the last message before the reply. Everything before the marker stays the same from call to
   call. `anthropic_cache=False` turns it off.
+- **System prompt.** A changed `DriveDeps.system_prompt` is taken up by the next message of an open session,
+  never by a run under way. It costs one uncached request, so change it rarely. `None` (the default) keeps
+  what a session has. `frozen_system_prompt=True` keeps the prompt each session has.
 - **Interrupt.** `op: cancel` sets the run's cancel flag (`Journal.request_cancel`, which needs no
   lease; Postgres keeps it in the `cancel_requests` table) and then delivers `cancel`. A running
   invocation sees the flag, stops the model call and ends the run as cancelled. If the session is
@@ -259,6 +262,7 @@ at this boundary (bounded length, conservative charset, no NUL/control character
 | `IRIS_AGENT` | Agent package exposing `build_agent(context)` (default `examples.sap_agent`) |
 | `IRIS_ARTIFACTS_BUCKET` / `IRIS_ARTIFACT_DIR` | S3 artifact bucket or local disk directory |
 | `IRIS_SCHEDULER_MODE` | `recording` (local) or `eventbridge` (`IRIS_EB_TARGET_ARN`, `IRIS_EB_ROLE_ARN`, `IRIS_EB_SCHEDULE_GROUP`, optional `IRIS_EB_DLQ_ARN`) |
+| `IRIS_FROZEN_SYSTEM_PROMPT` | `1` keeps each session on the system prompt it has (default off: the next message takes up a changed prompt) |
 | `IRIS_APPROVAL_TTL_S`, `IRIS_DEADLINE_MARGIN_MS` | Approval expiry TTL and deadline safety margin |
 | `IRIS_MAX_CLOCK_SKEW_MS` | Largest clock difference between workers and the journal to tolerate (default 2000). The lease outlives `deadline_at` by `IRIS_DEADLINE_MARGIN_MS` + this + 1 s, so it expires after Lambda's hard kill (SPEC §5.11) |
 | `IRIS_COMPACT_ENABLED`, `IRIS_COMPACT_TOKEN_THRESHOLD`, `IRIS_COMPACT_MAX_SUMMARY_CHARS` | Default compaction policy: on; from 48,000 projected tokens (~chars/4), only when a run is about to start; a summary of at most 24,000 characters. Unanswered user messages are kept as they are. A low threshold costs money: every compaction throws the provider's prompt cache away |

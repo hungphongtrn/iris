@@ -9,7 +9,7 @@ accepts. Invariants (SPEC 5.9):
 2. Dangling calls are closed with a synthetic non-empty result.
 3. Orphan tool messages are dropped.
 4. No empty content blocks or empty-content assistant messages.
-5. The frozen system prompt is always first, followed by compaction summaries.
+5. The system prompt in force is always first, followed by compaction summaries.
 """
 
 from dataclasses import dataclass, field
@@ -69,7 +69,7 @@ def _as_list(records: list[JournalRecord]) -> list[JournalRecord]:
 def _seed(
     system_prompt: str | None, summary_messages: list[ChatMessage] | None
 ) -> list[ChatMessage]:
-    """Start a projection with the frozen system prompt and optional summaries."""
+    """Start a projection with the system prompt and optional summaries."""
     messages: list[ChatMessage] = []
     if system_prompt is not None:
         messages.append(ChatMessage(role="system", content=_non_empty(system_prompt)))
@@ -209,9 +209,10 @@ def project_to_messages(
 ) -> list[ChatMessage]:
     """Project journal records into a wire-valid OpenRouter message list.
 
-    A compaction record inside `records` resets the projection to the frozen
-    system prompt plus that record's summaries, so the function also implements
-    "rehydrate from the latest compaction" when fed the full log.
+    A compaction record inside `records` resets the projection to that record's
+    system prompt plus its summaries, so the function also implements
+    "rehydrate from the latest compaction" when fed the full log. A runtime.update
+    that carries a prompt replaces the system message.
 
     The function is O(n): one pass for the execute-result index, one backward pass
     for assistant windows, one forward pass building messages (no per-record
@@ -219,7 +220,7 @@ def project_to_messages(
 
     Args:
         records: Journal records in offset order (post-compaction tail is enough).
-        system_prompt: Frozen session system prompt; omitted when None.
+        system_prompt: Prompt in force where `records` start; omitted when None.
         summary_messages: Compaction summaries to place right after the system prompt.
 
     Returns:
@@ -228,7 +229,8 @@ def project_to_messages(
     SPEC §5.9.
     """
     items = _as_list(records)
-    messages = _seed(system_prompt, summary_messages)
+    prompt = system_prompt
+    messages = _seed(prompt, summary_messages)
     index = _ProjectionIndex(
         records=items,
         next_assistant=_next_assistant_indexes(items),
@@ -237,12 +239,19 @@ def project_to_messages(
     pairing = _PairingState()
     for position, record in enumerate(items):
         if isinstance(record, CompactionRecord):
-            messages = _seed(system_prompt, record.summary_messages)
+            prompt = prompt if record.system_prompt is None else record.system_prompt
+            messages = _seed(prompt, record.summary_messages)
         elif isinstance(record, UserMessageRecord):
             messages.append(
                 ChatMessage(role="user", content=_non_empty(record.text, EMPTY_USER_PLACEHOLDER))
             )
         elif isinstance(record, RuntimeUpdate):
+            if record.system_prompt is not None:
+                # Slice assignment: replaces the system message, or adds one if there is none.
+                messages[: 0 if prompt is None else 1] = _seed(record.system_prompt, None)
+                prompt = record.system_prompt
+                if not record.rendered_text:
+                    continue
             messages.append(
                 ChatMessage(
                     role="user", content=_non_empty(record.rendered_text, "(runtime update)")
@@ -268,7 +277,7 @@ def reconstruct_request_messages(
     Args:
         records: Journal records for the session (offset ordered).
         request_record: The `llm.request` record to rebuild.
-        system_prompt: Frozen session system prompt.
+        system_prompt: Prompt of session.created, or of the anchor `records` start after.
         summary_messages: Anchor summary when the compaction record itself is not
             part of `records` (for example after rehydration).
 

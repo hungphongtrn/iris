@@ -8,6 +8,7 @@ Environment variables:
   - IRIS_SCHEDULER_MODE=recording|eventbridge and IRIS_EB_TARGET_ARN/ROLE_ARN/SCHEDULE_GROUP/DLQ_ARN
   - IRIS_APPROVAL_TTL_S, IRIS_DEADLINE_MARGIN_MS, IRIS_MAX_CLOCK_SKEW_MS
   - IRIS_AUDIT_LLM_REQUESTS (default off): store each full LLM request as an artifact
+  - IRIS_FROZEN_SYSTEM_PROMPT (default off): never take up a changed system prompt
 """
 
 from __future__ import annotations
@@ -264,6 +265,7 @@ class Runtime:
     trust_body_principal: bool = False
     retry_after_ms: int = DEFAULT_RETRY_AFTER_MS
     audit_requests: bool = False
+    frozen_system_prompt: bool = False
 
     def close(self) -> None:
         """Release host resources (the warm Postgres connection) when available."""
@@ -295,6 +297,7 @@ class Runtime:
             scheduler=self.scheduler,
             summarizer=summarizer,
             system_prompt=self.system_prompt,
+            frozen_system_prompt=self.frozen_system_prompt,
             model_config=self.model_config,
             approval_ttl_s=self.approval_ttl_s,
             compaction_policy=self.compaction_policy,
@@ -620,6 +623,7 @@ def build_runtime(env: Mapping[str, str] | None = None) -> Runtime:
         principal_resolver=RequestContextPrincipalResolver.from_env(cfg),
         trust_body_principal=_bool_env(cfg, "IRIS_TRUST_BODY_PRINCIPAL", default=False),
         audit_requests=_bool_env(cfg, "IRIS_AUDIT_LLM_REQUESTS", default=False),
+        frozen_system_prompt=_bool_env(cfg, "IRIS_FROZEN_SYSTEM_PROMPT", default=False),
         retry_after_ms=retry_after_ms,
     )
 

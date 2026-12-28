@@ -1,6 +1,6 @@
 # iris Specification
 
-Version 0.4.1 (beta). Every record and event in this version carries wire-format version `v: 1`
+Version 0.5.0 (beta). Every record and event in this version carries wire-format version `v: 1`
 (§6).
 
 iris is a tiny, spec-first, serverless-first durable agent core. It consists of:
@@ -33,9 +33,11 @@ and `spec/schema.json` (§6; the runner contract is `spec/conformance/README.md`
   `drive()` commits a park record and returns immediately with zero compute held. Host adapters
   arm wakeups and re-invoke `drive()` (§3.6).
 - **Single static tool + frozen prefix.** Every LLM request declares exactly one tool,
-  `execute` (CodeMode). The system prompt and tools array are frozen for the lifetime of a
-  session, preserving upstream KV-cache prefixes. Tools and skills are discovered dynamically via
-  host functions and announced in append-only `<runtime-update>` delta messages.
+  `execute` (CodeMode). The tools array and the `execute` description are frozen for the lifetime
+  of a session, preserving upstream KV-cache prefixes. Tools and skills are discovered
+  dynamically via host functions and announced in append-only `<runtime-update>` delta messages.
+  The system prompt is frozen for a run and changes only between runs (§5.2). Each change costs
+  one uncached request, so change it rarely and never put the time or a counter in it.
 - **Intent-first journaling.** Every side effect (`tools.call`) is recorded as `step.started`
   with `tool` and `args_hash` *before* dispatch, then `step.completed` (or `step.pending` /
   `step.unconfirmed`) after.
@@ -167,9 +169,9 @@ All records also have optional `offset`, `ts` and `run_id`.
 
 | `type` | Fields | Semantics |
 |---|---|---|
-| `session.created` | `session_id, manifest, system_prompt, principal?, model?, agent_id?` | First record. Freezes identity, initial announced manifest, system prompt. |
+| `session.created` | `session_id, manifest, system_prompt, principal?, model?, agent_id?` | First record. Freezes identity. Records the first announced manifest and system prompt. |
 | `user.message` | `principal, text, attachments: ArtifactRef[], message_id?, session_id?, sanitized?, raw_sha256?` | Accepted user input. `attachments` are journal-only: never projected to the model (§5.9). `session_id` names the session the run started in (§5.8 fork). A writer MUST set it; the schema keeps it optional so that older records stay readable, and a reader falls back as §5.8 says. |
-| `runtime.update` | `diff: ManifestDiff, announced_manifest, rendered_text` | Append-only capability delta announced to the model. |
+| `runtime.update` | `diff: ManifestDiff, announced_manifest, rendered_text, system_prompt?` | Append-only change: the capability delta announced to the model, and the new system prompt when it changed (§5.2). `rendered_text` is empty when the manifest did not change. |
 | `llm.request` | `generation_id, request, turn, attempt, message_count, messages_sha256, audit?` | Written before calling the model. `request` holds the wire request without its messages (model, settings, tool definitions). `message_count` and `messages_sha256` (§4 canonical JSON, SHA-256) describe the full message list sent; `audit` is an `ArtifactRef` to the full request when request auditing is on (§5.3). |
 | `llm.response` | `generation_id, response (raw wire JSON), usage?, cost_usd, model?, finish_reason?, sanitized?, raw_sha256?` | Raw wire audit plus usage/cost. `cost_usd` is finite and never negative: a reported cost is normalised before it is stored (§5.3 B.4). |
 | `assistant.message` | `generation_id?, text, tool_calls[], interrupted: bool = false` | Normalized assistant output. `interrupted` marks the part of a reply that stood when the user interrupted the run (§5.3 Step B). |
@@ -186,7 +188,7 @@ All records also have optional `offset`, `ts` and `run_id`.
 | `turn.done` | `stop_reason` | Run terminal record. |
 | `turn.failed` | `error, code?, sanitized?, raw_sha256?` | Run terminal failure record. |
 | `cancel.requested` | `principal?, reason?, sanitized?, raw_sha256?` | The run was cancelled. `principal` and `reason` are null when the cancel flag ended it (§5.3). |
-| `compaction` | `anchor_version, compacted_up_to_offset, summary_messages[], manifest_snapshot, run_counters?, recent_message_ids[], open_run_message_id, open_run_principal, open_run_session_id?, open_run_approval_call_id?, open_run_wake_id?, system_prompt, next_call_seq` | Summary anchor; rows are never deleted. `anchor_version` is `2` (§5.8). `open_run_principal` is the `Principal` of the open run's `user.message`, `null` when there is no open run. `open_run_message_id` is the `message_id` of the `user.message` that started the open run; it is present and `null` when there is no open run or that message had no id. `run_counters` carries the open run's budget counters across the anchor; `recent_message_ids` carries the bounded horizon of accepted `message_id`s so at-least-once dedupe survives compaction. `system_prompt` is the session's frozen prompt and `next_call_seq` the number of the next tool-call id. The three `open_run_*` identifiers are the open run's origin session, latest approval park and latest wake, when it has them. `open_run_approval_call_id` is set only while that park's `execute` call has no `execute.result` (§5.2). |
+| `compaction` | `anchor_version, compacted_up_to_offset, summary_messages[], manifest_snapshot, run_counters?, recent_message_ids[], open_run_message_id, open_run_principal, open_run_session_id?, open_run_approval_call_id?, open_run_wake_id?, system_prompt, next_call_seq` | Summary anchor; rows are never deleted. `anchor_version` is `2` (§5.8). `open_run_principal` is the `Principal` of the open run's `user.message`, `null` when there is no open run. `open_run_message_id` is the `message_id` of the `user.message` that started the open run; it is present and `null` when there is no open run or that message had no id. `run_counters` carries the open run's budget counters across the anchor; `recent_message_ids` carries the bounded horizon of accepted `message_id`s so at-least-once dedupe survives compaction. `system_prompt` is the prompt in force and `next_call_seq` the number of the next tool-call id. The three `open_run_*` identifiers are the open run's origin session, latest approval park and latest wake, when it has them. `open_run_approval_call_id` is set only while that park's `execute` call has no `execute.result` (§5.2). |
 | `execute.result` | `tool_call_id, content, status, artifact?, next_step_index?, sanitized?, raw_sha256?` | Exact tool-result string fed back to the model for an execute call, including the calls a cancel or a new message leaves unanswered (§5.2). `next_step_index` is the step number after the pass's last `tools.call` (§2), null when no pass ran. |
 
 ### 2.6 Client stream events (`ClientStreamEvent` union)
@@ -605,7 +607,10 @@ drive(session_id, input, deps, budget, deadline_at) -> Outcome
 
 `deps` bundles the ports (`journal, sandbox, registry, model, artifacts, clock, ids, summarizer`)
 and the host settings (`system_prompt`, `model_config`, `approval_ttl_s`, `lease_padding_s`,
-`inline_limit_bytes`, `max_snapshot_bytes`). `deadline_at` is an instant in UTC.
+`inline_limit_bytes`, `max_snapshot_bytes`, `frozen_system_prompt`). `system_prompt` may be
+absent: the deployment then names none. An empty string is a prompt. `frozen_system_prompt`
+(default false) records no prompt change, so a session keeps the prompt it has. `deadline_at` is an
+instant in UTC.
 
 Each invocation is one bounded step: it returns when the run has ended or parked, or the input is a
 no-op, busy or rejected. It leaves no work of its own running, never owns timers and never waits
@@ -634,10 +639,11 @@ session: never two at once and never re-entered, also when written with async/aw
      of each `llm.response` (already finite and not negative, §5.3 B.4),
      one delay park per `turn.parked(reason="delay")`, the highest `attempt` per turn, and
      `deadline_pauses` (one per `turn.paused`, back to 0 at the progress records of §5.3).
-   - frozen values: the system prompt (`session.created.system_prompt`) and the tool-call
-     counter are session-wide. A compaction anchor carries both (`system_prompt`,
-     `next_call_seq`); nothing behind the anchor is ever read, and the currently configured
-     prompt is never substituted.
+   - system prompt in force: last of `session.created.system_prompt` and
+     `runtime.update.system_prompt`. A request is never built from the currently configured
+     prompt, only from the recorded one.
+   - session-wide values: a compaction anchor carries the prompt in force and the tool-call
+     counter (`system_prompt`, `next_call_seq`); nothing behind the anchor is ever read.
 4. A `ConflictError` or `LeaseError` during appends returns `SessionBusy`; nothing is left
    half-committed because every commit is atomic. An `IdempotentReplayError` (an idempotency key
    reused with a different payload) is not a busy session: the key carries the lease token (step
@@ -665,7 +671,8 @@ for `deadline`; the expiry for `approval`). Without an active park all three are
 record follows the anchor. Only `UserMessage` is accepted: in one atomic append write
 `session.created(session_id, manifest=registry.manifest(), system_prompt=deps.system_prompt,
 principal=principal, model=deps.model_config.model, agent_id=...)` and `user.message` (stream
-`turn.started`), then start a new run (`run_id = ids.new_id("run")`). Other inputs return `NoOp(reason="unknown_session")`
+`turn.started`), then start a new run (`run_id = ids.new_id("run")`). When the deployment names no
+system prompt, `""` is recorded. Other inputs return `NoOp(reason="unknown_session")`
 with no append.
 
 **Ending an unfinished run.** A run is cancelled (by a `Cancel` input or by its flag, §5.3) or
@@ -704,6 +711,14 @@ results (§5.3 Step C); the capped content then keeps at its top level `status`,
 **Existing session, `UserMessage`:**
 - Append `user.message` with a fresh `run_id` and start a new run. An open or parked run is
   superseded in that same append (above).
+- **A changed system prompt** is taken up here and nowhere else. When the deployment names a
+  prompt that differs from the one in force and `frozen_system_prompt` is false, the same append
+  holds one `runtime.update` directly after `user.message`: `system_prompt` is the new prompt,
+  and `diff`, `announced_manifest` and `rendered_text` describe the current manifest
+  (`rendered_text` is `""` when it is unchanged). Step A then has nothing left to announce. A
+  run that is resumed, redelivered, woken, approved or recovered keeps the prompt in force,
+  whatever is deployed. A message that supersedes an open or parked run starts a new run, so it
+  takes up the new prompt. A redelivery never appends the record again.
 - At-least-once delivery needs `message_id`: a message without one always starts a new run, even
   if identical to the open run's. Callers needing redelivery safety MUST supply it. When one is
   supplied and a `user.message` with that id was already accepted, append nothing for it. If its
@@ -873,11 +888,11 @@ If the diff is non-empty:
 2. Append `runtime.update(diff, announced_manifest=current, rendered_text)` (one atomic append).
 3. `announced_manifest = current`. Projection renders `rendered_text` as an appended
    `role="user"` delta message at its journal position (never mutates the system prompt or prior
-   messages; never uses a mid-thread `system` role).
+   messages; never uses a mid-thread `system` role). Step A never records a system prompt.
 
 #### Step B — LLM call
 
-1. Build `ChatRequest` with frozen prefix: system prompt from `session.created.system_prompt`,
+1. Build `ChatRequest` with the system prompt in force (§5.1),
    `tools=[execute ToolDef]`, plus projected messages (5.9) including any pending runtime update.
    The request has `stream: true` and no `stream_options` (§3.4).
 2. `t` is one past the last turn that got a response, or the same turn on a retry. When a
@@ -1215,8 +1230,8 @@ before calling `drive()`; the core check does not depend on it.
   attempt, so that request does not block it. An anchor outside this boundary hides
   `tool.parked`, `step.*` and assistant records that a later input still needs.
 - The anchor (`anchor_version` 2) carries what a reader needs about the closed history behind
-  it (summary, manifest, counters, accepted message ids, the open run's identity), so no input
-  reads records behind the latest anchor. It carries no park, step or pending-call state, which
+  it (summary, manifest, system prompt, counters, accepted message ids, the open run's identity), so
+  no input reads records behind the latest anchor. It carries no park, step or pending-call state, which
   is why the boundary above is required.
 - `CompactionRecord` is appended as a normal record at offset `C`, normally with
   `compacted_up_to_offset = C - 1`. It summarizes all records with
@@ -1269,23 +1284,29 @@ before calling `drive()`; the core check does not depend on it.
 - After compaction, the next runtime diff compares against `manifest_snapshot` (unless a later
   `runtime.update` exists in the tail).
 - Forked sessions inherit compactions in their prefix; a fork at `at_offset` sees only
-  compactions with `offset < at_offset`.
+  compactions with `offset < at_offset`. Its prompt in force is read from the records it sees:
+  a fork taken before a prompt change has the old prompt, and its next message takes up the
+  deployed one.
 
 ### 5.9 Projection to wire messages (invariants)
 
 `project_to_messages(rehydration, records)` is a pure function that must always produce a
 wire-valid OpenRouter request:
 
-1. First message: `role="system"` with the frozen session system prompt. Next the static
+1. First message: `role="system"` with the system prompt in force. It starts as that of
+   `session.created`; a `runtime.update` with a `system_prompt` replaces it, and every later
+   message stays where it is. Next the static
    single `execute` tool definition (frozen for the session's lifetime).
-2. If compacted: prepend `summary_messages` after the system message. Only messages with role
+2. If compacted: the system message holds the anchor's `system_prompt`, and
+   `summary_messages` follow it. Only messages with role
    `system`, `user` or `assistant`, no tool calls and non-empty content are kept.
 3. Map records to messages in order:
    - `user.message` → `user` message with `text` (the placeholder when it is empty). Its
      `attachments` are journal-only references: they are never projected to the model in this
      version.
    - `runtime.update` → `user` message whose content is `rendered_text` (never a mid-thread
-     `system` message).
+     `system` message). A `runtime.update` with a `system_prompt` also replaces the first
+     message (rule 1) and gives a `user` message only when `rendered_text` is not empty.
    - `assistant.message` → `assistant` message with non-empty `text` content and/or
      `tool_calls`; if text is empty and tool_calls exist, `content` is omitted/None; never an
      empty-string content assistant message without tool_calls. With `interrupted`, `content` is
@@ -1310,7 +1331,7 @@ wire-valid OpenRouter request:
 
    | Empty field | Message content |
    |---|---|
-   | frozen system prompt | `(empty)` |
+   | system prompt | `(empty)` |
    | `user.message.text` | `(empty message)` |
    | `runtime.update.rendered_text` | `(runtime update)` |
    | `execute.result.content` | `{}` |
@@ -1473,7 +1494,11 @@ contract suite enforces them:
   lists each one. 0.2 and 0.3 workers MUST NOT share sessions (a 0.2 reader ignores
   `result_artifact`); 0.3 reads 0.2 journals. 0.3 and 0.4 workers may share sessions (journal
   records are unchanged), but a 0.3 reader still skips deleted events silently, and a 0.3
-  retention job can leave holes, so stop it when upgrading.
+  retention job can leave holes, so stop it when upgrading. 0.5 reads 0.4 journals. 0.4 and
+  0.5 workers MUST NOT share sessions while prompts change: a 0.4 reader ignores
+  `runtime.update.system_prompt`, keeps sending the old prompt, writes it into its anchors and
+  shows an update with no text as `(runtime update)`. To upgrade step by step, set
+  `frozen_system_prompt` until every worker runs 0.5.
 - `spec/schema.json` is generated from the reference models by
   `examples/iris-py/scripts/export_schema.py`; the reference's tests fail when the committed
   file is stale. Every tagged union member requires `type` and `v` on the wire. Names under

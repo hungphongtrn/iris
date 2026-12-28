@@ -77,7 +77,8 @@ class Harness:
     budget: ExecBudget = field(default_factory=ExecBudget)
     deadline_at: datetime | None = None
     approval_ttl_s: float = 3600.0
-    system_prompt: str = SYSTEM_PROMPT
+    system_prompt: str | None = SYSTEM_PROMPT
+    frozen_system_prompt: bool = False
     compaction_policy: Any = None
     summarizer: Any = None
     inline_limit_bytes: int = 262_144
@@ -126,6 +127,7 @@ class Harness:
             ids=self.ids,
             summarizer=self.summarizer,
             system_prompt=self.system_prompt,
+            frozen_system_prompt=self.frozen_system_prompt,
             model_config=ModelConfig(model="mock/model"),
             approval_ttl_s=self.approval_ttl_s,
             compaction_policy=self.compaction_policy,

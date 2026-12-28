@@ -88,8 +88,8 @@ journal. It carries:
 | `log: SessionLog` | The journal snapshot read at entry plus every record appended since. Holds the tail offset for CAS appends and lookup indexes (by step key, pass id, call id). Every append goes through it. |
 | `deps`, `budget`, `deadline_at` | Ports and limits for this invocation. |
 | `anchor`, `anchor_index` | Latest compaction record and its position, if any. |
-| `tracker: _StateTracker` | Folds records into `_State` (open run, active park, announced manifest, run counters). `update(records)` is incremental. |
-| `principals`, `call_seq`, `system_prompt` | Lazily filled caches. `call_seq` is the next tool-call id number. |
+| `tracker: _StateTracker` | Folds records into `_State` (open run, active park, announced manifest, system prompt, run counters). `update(records)` is incremental. |
+| `principals`, `call_seq` | Lazily filled caches. `call_seq` is the next tool-call id number. |
 
 `_run_loop` has no round limit: budgets end a run. A round that appends nothing fails it with
 `turn.failed` ("drive stalled"), since it would repeat for ever.

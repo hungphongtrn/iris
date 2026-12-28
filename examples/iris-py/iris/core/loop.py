@@ -204,7 +204,10 @@ class DriveDeps:
     ids: IdGen
     summarizer: Summarizer | None = None
     scheduler: Scheduler | None = None
-    system_prompt: str = ""
+    system_prompt: str | None = None
+    """The deployment's prompt; None names none, so a session keeps the one it has."""
+    frozen_system_prompt: bool = False
+    """Never take up a changed prompt: a session keeps the one it has."""
     model_config: ModelConfig = ModelConfig(model="mock/model")
     approval_ttl_s: float = APPROVAL_DEFAULT_TTL_S
     compaction_policy: CompactionPolicy | None = None
@@ -252,6 +255,8 @@ class _State:
     park: _Park | None
     cancelled: bool
     counters: RunCounters = field(default_factory=RunCounters)
+    prompt: str | None = None
+    """The system prompt last recorded for the session."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +282,7 @@ class _StateTracker:
     open_run: str | None
     park: _Park | None
     cancelled: bool
+    prompt: str | None = None
     llm_turns: int = 0
     cost_usd: float = 0.0
     delay_parks: int = 0
@@ -290,13 +296,14 @@ class _StateTracker:
     def from_anchor(
         cls, anchor: CompactionRecord | None, records: list[JournalRecord]
     ) -> "_StateTracker":
-        """Seed from a compaction anchor (manifest, counters) and fold the tail."""
+        """Seed from a compaction anchor (manifest, prompt, counters) and fold the tail."""
         tracker = cls(
             announced=anchor.manifest_snapshot if anchor is not None else Manifest(),
             # The anchor is written mid-run, so it names the run even with an empty tail.
             open_run=anchor.run_id if anchor is not None else None,
             park=None,
             cancelled=False,
+            prompt=anchor.system_prompt if anchor is not None else None,
         )
         if anchor is not None and anchor.run_counters is not None:
             tracker._load(anchor.run_counters)
@@ -317,6 +324,7 @@ class _StateTracker:
             open_run=self.open_run,
             park=self.park,
             cancelled=self.cancelled,
+            prompt=self.prompt,
             counters=RunCounters(
                 llm_turns=self.llm_turns,
                 cost_usd=self.cost_usd,
@@ -345,8 +353,9 @@ class _StateTracker:
         self.responded_turns = set()
 
     def _fold(self, record: JournalRecord) -> None:
-        """Apply one record to manifest, run, park, cancel and counter state."""
+        """Apply one record to manifest, prompt, run, park, cancel and counter state."""
         self.announced = _announced_after(self.announced, record)
+        self.prompt = _prompt_after(self.prompt, record)
         if isinstance(record, UserMessageRecord):
             self.open_run, self.park, self.cancelled = record.run_id, None, False
             self._reset()
@@ -412,7 +421,6 @@ class _Drive:
     call_seq: int | None = None
     """Number of the next tool-call id, once something needed it."""
     anchor_index: int | None = None
-    system_prompt: str | None = None
     reported_aborts: set[str] = field(default_factory=set)
     """Generations this invocation already followed with `generation.aborted`."""
 
@@ -586,6 +594,13 @@ def _announced_after(announced: Manifest, record: JournalRecord) -> Manifest:
     return announced
 
 
+def _prompt_after(prompt: str | None, record: JournalRecord) -> str | None:
+    """Update the recorded system prompt from session.created / runtime.update records."""
+    if isinstance(record, (SessionCreated, RuntimeUpdate)) and record.system_prompt is not None:
+        return record.system_prompt
+    return prompt
+
+
 def _run_after(open_run: str | None, record: JournalRecord) -> str | None:
     """Recover an open run from mid-run records after a compaction cut."""
     if open_run is not None or record.run_id is None or record.run_id == "":
@@ -652,7 +667,7 @@ def _start_session(d: _Drive, message: UserMessage) -> None:
     created = SessionCreated(
         session_id=d.session_id,
         manifest=d.deps.registry.manifest(),
-        system_prompt=d.deps.system_prompt,
+        system_prompt=d.deps.system_prompt or "",
         principal=message.principal,
         model=d.deps.model_config.model,
         agent_id=d.deps.agent_id,
@@ -731,10 +746,24 @@ def _on_user_message(d: _Drive, state: _State, message: UserMessage) -> Outcome 
             raw_sha256=message.mark.raw_sha256,
         )
     )
+    records.extend(_prompt_update(d, state))
     d.log.run_id = run_id
     events.append(_turn_started(run_id, message))
     d.log.append(records, events, key=f"user.message:{run_id}")
     return None
+
+
+def _prompt_update(d: _Drive, state: _State) -> list[RuntimeUpdate]:
+    """The record that takes up a changed prompt, with any manifest change in it.
+
+    Only a message that starts a run appends it, so a run keeps its prompt.
+
+    SPEC §5.2.
+    """
+    prompt = d.deps.system_prompt
+    if d.deps.frozen_system_prompt or prompt is None or prompt == state.prompt:
+        return []
+    return [_manifest_update(state.announced, d.deps.registry.manifest(), prompt)]
 
 
 def _on_duplicate_message(
@@ -1462,16 +1491,8 @@ def _on_interrupted(d: _Drive, state: _State, generation_id: str, text: str) -> 
 
 
 def _system_prompt(d: _Drive) -> str:
-    """The prompt frozen for the session, not the one deployed now."""
-    if d.system_prompt is None:
-        if d.anchor is not None and d.anchor.system_prompt is not None:
-            d.system_prompt = d.anchor.system_prompt
-        else:
-            d.system_prompt = next(
-                (r.system_prompt for r in d.log.records if isinstance(r, SessionCreated)),
-                d.deps.system_prompt,
-            )
-    return d.system_prompt
+    """The prompt last recorded, which is not always the one deployed now."""
+    return (d.tracker.prompt if d.tracker is not None else None) or ""
 
 
 def _next_call_seq(d: _Drive) -> int:
@@ -1549,25 +1570,29 @@ def _request_record(
     )
 
 
+def _manifest_update(
+    announced: Manifest, current: Manifest, system_prompt: str | None = None
+) -> RuntimeUpdate:
+    """The runtime.update from the announced manifest to the current one."""
+    diff = diff_manifest(announced, current)
+    return RuntimeUpdate(
+        diff=diff,
+        announced_manifest=current,
+        rendered_text=render_runtime_update(diff, current),
+        system_prompt=system_prompt,
+    )
+
+
 def _runtime_update(d: _Drive, state: _State) -> Manifest:
     """Append a runtime.update delta when the registry manifest changed.
 
     SPEC §5.3 Step A.
     """
     current = d.deps.registry.manifest()
-    diff = diff_manifest(state.announced, current)
-    if diff.is_empty():
+    update = _manifest_update(state.announced, current)
+    if update.diff.is_empty():
         return state.announced
-    d.log.append(
-        [
-            RuntimeUpdate(
-                diff=diff,
-                announced_manifest=current,
-                rendered_text=render_runtime_update(diff, current),
-            )
-        ],
-        key=f"runtime.update:{d.log.tail_offset}",
-    )
+    d.log.append([update], key=f"runtime.update:{d.log.tail_offset}")
     return current
 
 
