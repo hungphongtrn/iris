@@ -152,7 +152,6 @@ DEFAULT_LEASE_PADDING_S = 5.0
 EARLY_WAKE_TOLERANCE_S = 2.0
 DEFAULT_MESSAGE_ID_HORIZON = 256
 """Accepted message ids carried past a compaction anchor for at-least-once dedupe."""
-MAX_ITERATIONS = 1000
 FORK_CLOSED = "fork_closed_inherited_run"
 """Error and code of the turn.failed that closes a run a fork inherited."""
 
@@ -1258,7 +1257,8 @@ def _run_loop(d: _Drive) -> Outcome:
             error="drive is missing its state tracker", code="internal", session_id=d.session_id
         )
     _abort_abandoned_generation(d, tracker.update(d.log.records).open_run)
-    for _ in range(MAX_ITERATIONS):
+    # Budgets end a run; a round that changes nothing would repeat for ever.
+    while True:
         state = tracker.update(d.log.records)
         if state.open_run is not None:
             d.log.run_id = state.open_run
@@ -1277,8 +1277,7 @@ def _run_loop(d: _Drive) -> Outcome:
         if outcome is not None:
             return outcome
         if d.log.tail_offset == before:
-            return TurnFailed(error="drive stalled", code="internal", session_id=d.session_id)
-    return TurnFailed(error="iteration limit exceeded", code="internal", session_id=d.session_id)
+            return _fail_turn(d, "drive stalled", "internal")
 
 
 def _abort_abandoned_generation(d: _Drive, run_id: str | None) -> None:
@@ -1926,10 +1925,15 @@ def _run_script(d: _Drive, bridge: JournalBridge, code: str, blob: bytes | None)
     raise stopped
 
 
+def _not_json(constant: str) -> object:
+    """Reject NaN and the infinities, which `json` reads and JSON does not have."""
+    raise ValueError(constant)
+
+
 def _parse_code(call: ToolCall) -> str | None:
     """Extract `code` from an execute tool call's JSON arguments."""
     try:
-        payload = json.loads(call.function.arguments)
+        payload = json.loads(call.function.arguments, parse_constant=_not_json)
     except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(payload, dict):

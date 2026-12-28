@@ -21,6 +21,7 @@ from pydantic import (
     Field,
     ModelWrapValidatorHandler,
     PrivateAttr,
+    StrictBool,
     TypeAdapter,
     model_validator,
 )
@@ -544,7 +545,7 @@ class ApprovalDecision(MarkedInput):
 
     type: Literal["approval.decision"] = "approval.decision"
     call_id: SafeStr
-    approved: bool
+    approved: StrictBool
     approver: Principal
     reason: SanitizedStr | None = None
 

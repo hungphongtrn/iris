@@ -9662,6 +9662,141 @@
           ]
         }
       ]
+    },
+    {
+      "name": "a_tool_removed_before_its_wake_is_answered_without_a_new_start",
+      "description": "A safe tool returns pending and is removed before its wake arrives. The retry is answered unknown_tool: the started step is completed, tool.completed(status=error) is streamed, and no second step.started is written (SPEC 5.5).",
+      "tools": [
+        {
+          "name": "job",
+          "replay": "safe",
+          "behaviour": {
+            "type": "pending",
+            "wake_at": "2026-12-23T00:00:00Z"
+          }
+        }
+      ],
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "code": "tools.call {\"name\": \"job\", \"args\": {}}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.parked",
+            "reason": "delay"
+          }
+        },
+        {
+          "remove_tools": [
+            "job"
+          ],
+          "input": {
+            "type": "resume.delay",
+            "wake_id": "$park.wake_id"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_step_result": {
+            "status": "error",
+            "code": "unknown_tool",
+            "tool": "job"
+          },
+          "expect_record_fields": [
+            {
+              "type": "step.started",
+              "index": -1,
+              "fields": {
+                "attempt": 1
+              }
+            }
+          ],
+          "expect_stream_fields": [
+            {
+              "type": "tool.completed",
+              "index": 0,
+              "fields": {
+                "status": "error"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "execute_arguments_with_nan_or_an_infinity_are_not_json",
+      "description": "NaN, Infinity and -Infinity are not JSON, so execute arguments that hold one are answered invalid_arguments and the code does not run (SPEC 5.3 Step B item 6).",
+      "model": [
+        {
+          "kind": "tool_calls",
+          "calls": [
+            {
+              "id": "c1",
+              "arguments": "{\"code\": \"stdout ran\", \"limit\": NaN}"
+            },
+            {
+              "id": "c2",
+              "arguments": "{\"code\": \"stdout ran\", \"limit\": Infinity}"
+            },
+            {
+              "id": "c3",
+              "arguments": "{\"code\": \"stdout ran\", \"limit\": -Infinity}"
+            }
+          ]
+        },
+        {
+          "kind": "text",
+          "content": "done"
+        }
+      ],
+      "steps": [
+        {
+          "input": {
+            "type": "user.message",
+            "text": "go"
+          },
+          "expect_outcome": {
+            "type": "turn.done",
+            "stop_reason": "assistant"
+          },
+          "expect_execute_statuses": [
+            "error",
+            "error",
+            "error"
+          ],
+          "expect_execute_content_fields": [
+            {
+              "status": "error",
+              "code": "invalid_arguments"
+            },
+            {
+              "status": "error",
+              "code": "invalid_arguments"
+            },
+            {
+              "status": "error",
+              "code": "invalid_arguments"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
